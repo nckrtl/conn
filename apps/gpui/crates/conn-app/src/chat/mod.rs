@@ -3,6 +3,8 @@
 
 mod approval_state;
 pub(crate) use conn_markdown::artifact_template;
+#[cfg(all(test, target_os = "macos"))]
+mod annotation_popover_shots;
 mod attachment_thumb;
 mod background_command;
 #[cfg(test)]

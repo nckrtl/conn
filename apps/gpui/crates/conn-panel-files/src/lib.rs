@@ -3933,7 +3933,9 @@ mod tests {
             focus_chart(window, cx);
             window.press("cmd-shift-a", cx);
             assert!(!files.read(cx).annotations.annotating, "no project yet");
-            files.update(cx, |files, cx| files.sync_annotations(Vec::new(), true, cx));
+            files.update(cx, |files, cx| {
+                files.sync_annotations(Vec::new(), Default::default(), true, cx)
+            });
             window.click("files-mermaid-annotations", cx);
             assert!(
                 files.read(cx).annotations.queue_open,
@@ -4023,7 +4025,12 @@ mod tests {
             let files_ref = files.read(cx);
             assert!(!files_ref.annotations.saving, "the next pin is not saving");
             let (path, _) = files_ref.diagram_file().expect("a drawn chart");
-            let pins = mermaid::pins(&files_ref.annotations.annotations, path, true);
+            let pins = mermaid::pins(
+                &files_ref.annotations.annotations,
+                &files_ref.annotations.claimers,
+                path,
+                true,
+            );
             assert_eq!(pins.as_array().map(Vec::len), Some(1), "{pins}");
             // Escape drops the next pin, then leaves the mode, and the page is told;
             // Cmd+Shift+A turns it on again.

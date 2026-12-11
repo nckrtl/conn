@@ -1962,3 +1962,59 @@ test("an image that loads above the element in a scroll pane moves its pin", { s
     await page.until(async () => (await watched(page)).loads === 0, "load and font listeners released when annotate mode ends");
   }, "/media", { untilReady: true }),
 );
+
+test("a pin in progress names the thread that claimed it", { skip }, () =>
+  withPage(async (page) => {
+    await page.inject();
+    await page.setMode(true);
+    const { pin } = await annotate(page, "#page-target", "claimed pin");
+    // Conn's list reply carries `connClaimedBy` on an annotation in progress.
+    page.submitted[0] = {
+      ...page.submitted[0],
+      status: "in_progress",
+      revision: 2,
+      claimedByThreadId: "thread-1",
+      connClaimedBy: "Fix the header",
+    };
+    await page.evaluate("window.__connAnnotationsChanged()");
+    // CEF in Conn draws no `title` tooltips, so the overlay draws the label itself.
+    const marker = () =>
+      page.evaluate(`(() => {
+        const root = document.getElementById("conn-annotation-host")?.shadowRoot;
+        const pin = root?.querySelector("[data-annotation-marker]");
+        const label = root?.querySelector("[data-conn-claim-label]");
+        return pin && {
+          label: pin.getAttribute("aria-label"),
+          text: label ? label.textContent : null,
+          shown: label ? getComputedStyle(label).display !== "none" : false,
+        };
+      })()`);
+    const claimed = await page.until(async () => {
+      const now = await marker();
+      return now && now.text ? now : null;
+    }, "the pin in progress");
+    assert.equal(claimed.text, "Claimed by Fix the header");
+    assert.equal(claimed.label, "In progress annotation 1, claimed by Fix the header");
+    assert.equal(claimed.shown, false, "the label waits for the pointer");
+    await page.move(pin.cx, pin.cy);
+    await page.until(async () => (await marker()).shown, "the label on hover");
+
+    // The holder is renamed: same revision, new title.
+    page.submitted[0] = { ...page.submitted[0], connClaimedBy: "Header and footer" };
+    await page.evaluate("window.__connAnnotationsChanged()");
+    await page.until(
+      async () => (await marker()).text === "Claimed by Header and footer",
+      "the renamed holder",
+    );
+
+    // Released: back to waiting, no claimer.
+    const { connClaimedBy: _, claimedByThreadId: __, ...released } = page.submitted[0];
+    page.submitted[0] = { ...released, status: "todo", revision: 3 };
+    await page.evaluate("window.__connAnnotationsChanged()");
+    const waiting = await page.until(async () => {
+      const now = await marker();
+      return now && now.text === null ? now : null;
+    }, "the released pin");
+    assert.equal(waiting.label, "Edit annotation 1");
+  }),
+);

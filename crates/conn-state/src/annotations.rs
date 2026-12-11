@@ -1,9 +1,11 @@
 //! Pure Rust annotation queue helpers matching Conn's `apps/web/src/annotations/annotationQueue.ts`.
 //!
 //! GPUI-free and `#![forbid(unsafe_code)]` so both `conn-gpui` and a future SwiftUI iOS client
-//! share identical annotation states and pin captures. Conn Server queues annotations as runs
-//! and builds their prompts; the queue's rows live in [`crate::queue`].
+//! share identical annotation states and pin captures. Annotations do not queue in threads: a
+//! thread claims one (`annotations.claim`), and the record names that thread in
+//! `claimedByThreadId` until it is completed or released.
 
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_contract::support::JsNumber;
@@ -77,6 +79,89 @@ pub fn count_annotations(records: &[AnnotationRecord]) -> AnnotationQueueCounts 
         }
     }
     counts
+}
+
+/// The titles of the threads that hold claims, by thread id.
+pub type ClaimerTitles = BTreeMap<String, String>;
+
+/// Shown when the thread that holds a claim is not known here: it is deleted, on a page not
+/// loaded yet, or the claim predates `claimedByThreadId`.
+pub const UNKNOWN_CLAIMER: &str = "Unknown thread";
+
+/// The titles of the threads that hold the claims in `records`, read with `title_of`. A thread
+/// `title_of` does not know, or whose title is blank, is left out.
+#[must_use]
+pub fn claimer_titles(
+    records: &[AnnotationRecord],
+    title_of: impl Fn(&str) -> Option<String>,
+) -> ClaimerTitles {
+    let mut titles = ClaimerTitles::new();
+    for record in records {
+        if record.status != AnnotationStatus::InProgress {
+            continue;
+        }
+        let Some(thread_id) = record.claimed_by_thread_id.as_deref() else {
+            continue;
+        };
+        if titles.contains_key(thread_id) {
+            continue;
+        }
+        if let Some(title) = title_of(thread_id).filter(|title| !title.trim().is_empty()) {
+            titles.insert(thread_id.to_owned(), title.trim().to_owned());
+        }
+    }
+    titles
+}
+
+/// Who works on `record`: the title of the thread that holds its claim, or
+/// [`UNKNOWN_CLAIMER`]. `None` unless the annotation is `in_progress`.
+#[must_use]
+pub fn annotation_claimer(record: &AnnotationRecord, titles: &ClaimerTitles) -> Option<String> {
+    if record.status != AnnotationStatus::InProgress {
+        return None;
+    }
+    Some(
+        record
+            .claimed_by_thread_id
+            .as_deref()
+            .and_then(|thread_id| titles.get(thread_id))
+            .cloned()
+            .unwrap_or_else(|| UNKNOWN_CLAIMER.to_owned()),
+    )
+}
+
+/// A change to an annotation's claim the user makes in the annotation popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClaimChange {
+    /// `annotations.claim` for the thread the popover belongs to.
+    Claim,
+    /// `annotations.release`: back to `todo`, whoever holds the claim.
+    Release,
+    /// `annotations.complete`: done, whoever holds the claim.
+    Complete,
+}
+
+impl ClaimChange {
+    /// The control's label.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claim => "Claim",
+            Self::Release => "Release",
+            Self::Complete => "Complete",
+        }
+    }
+}
+
+/// The claim changes `record` offers: Claim while it is `todo`, Release and Complete while it is
+/// `in_progress`, none once it is done.
+#[must_use]
+pub fn claim_changes(record: &AnnotationRecord) -> &'static [ClaimChange] {
+    match record.status {
+        AnnotationStatus::Todo => &[ClaimChange::Claim],
+        AnnotationStatus::InProgress => &[ClaimChange::Release, ClaimChange::Complete],
+        AnnotationStatus::Done => &[],
+    }
 }
 
 /// Viewport-relative pin location (`0.0..=100.0` %) and surface CSS pixel dimensions.
@@ -365,6 +450,85 @@ mod tests {
                 question: 1,
             }
         );
+    }
+
+    fn claimed(id: &str, status: AnnotationStatus, thread: Option<&str>) -> AnnotationRecord {
+        let mut record = sample_record(id, 1, status, None);
+        record.claimed_by_thread_id = thread.map(str::to_owned);
+        record
+    }
+
+    #[test]
+    fn claimer_titles_read_only_the_threads_that_hold_claims() {
+        let records = vec![
+            claimed("a1", AnnotationStatus::InProgress, Some("t-1")),
+            claimed("a2", AnnotationStatus::InProgress, Some("t-1")),
+            claimed("a3", AnnotationStatus::InProgress, Some("t-gone")),
+            claimed("a4", AnnotationStatus::InProgress, Some("t-blank")),
+            // A done or todo record names no holder that counts.
+            claimed("a5", AnnotationStatus::Done, Some("t-2")),
+            claimed("a6", AnnotationStatus::Todo, None),
+            claimed("a7", AnnotationStatus::InProgress, None),
+        ];
+        let asked = std::cell::RefCell::new(Vec::new());
+        let titles = claimer_titles(&records, |thread_id| {
+            asked.borrow_mut().push(thread_id.to_owned());
+            match thread_id {
+                "t-1" => Some(" Fix the header ".to_owned()),
+                "t-blank" => Some("  ".to_owned()),
+                _ => None,
+            }
+        });
+        assert_eq!(
+            titles,
+            ClaimerTitles::from([("t-1".to_owned(), "Fix the header".to_owned())])
+        );
+        // Each holder is looked up once; done and unclaimed records are not looked up.
+        assert_eq!(*asked.borrow(), ["t-1", "t-gone", "t-blank"]);
+    }
+
+    #[test]
+    fn the_claimer_is_the_holding_threads_title_or_unknown() {
+        let titles = ClaimerTitles::from([("t-1".to_owned(), "Fix the header".to_owned())]);
+        let claimer = |record: AnnotationRecord| annotation_claimer(&record, &titles);
+        assert_eq!(
+            claimer(claimed("a", AnnotationStatus::InProgress, Some("t-1"))).as_deref(),
+            Some("Fix the header")
+        );
+        // A deleted or unloaded thread, and a claim from before claimedByThreadId.
+        assert_eq!(
+            claimer(claimed("a", AnnotationStatus::InProgress, Some("t-gone"))).as_deref(),
+            Some(UNKNOWN_CLAIMER)
+        );
+        assert_eq!(
+            claimer(claimed("a", AnnotationStatus::InProgress, None)).as_deref(),
+            Some(UNKNOWN_CLAIMER)
+        );
+        // Only work in progress has a claimer.
+        assert_eq!(
+            claimer(claimed("a", AnnotationStatus::Todo, Some("t-1"))),
+            None
+        );
+        assert_eq!(
+            claimer(claimed("a", AnnotationStatus::Done, Some("t-1"))),
+            None
+        );
+    }
+
+    #[test]
+    fn claim_changes_follow_the_status() {
+        assert_eq!(
+            claim_changes(&claimed("a", AnnotationStatus::Todo, None)),
+            [ClaimChange::Claim]
+        );
+        let mut question = claimed("a", AnnotationStatus::Todo, None);
+        question.question = Some(true);
+        assert_eq!(claim_changes(&question), [ClaimChange::Claim]);
+        assert_eq!(
+            claim_changes(&claimed("a", AnnotationStatus::InProgress, Some("t"))),
+            [ClaimChange::Release, ClaimChange::Complete]
+        );
+        assert!(claim_changes(&claimed("a", AnnotationStatus::Done, None)).is_empty());
     }
 
     #[test]

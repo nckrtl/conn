@@ -932,6 +932,15 @@ fn render_controls_rail(
                     });
                 })
             },
+            on_change_claim: {
+                let entity = entity.clone();
+                Rc::new(move |id, change, _, cx| {
+                    entity.update(cx, |_p, cx| {
+                        cx.emit(AnnotationAction::ChangeClaim { id, change });
+                        cx.notify();
+                    });
+                })
+            },
             on_set_confirming_remove: {
                 let entity = entity.clone();
                 Rc::new(move |confirming, _, cx| {

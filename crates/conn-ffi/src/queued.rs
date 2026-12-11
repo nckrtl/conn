@@ -119,7 +119,10 @@ pub(crate) enum QueueCall {
 /// Builds the call for a queue control's request.
 pub(crate) fn queue_call(request: &QueueRequest) -> Result<QueueCall, serde_json::Error> {
     use conn_client::commands;
-    use conn_contract::to_json;
+    // Annotation requests are unary RPCs; the rest are orchestration commands.
+    if let Some((method, payload)) = request.rpc() {
+        return Ok(QueueCall::Rpc(method, payload));
+    }
     let command = match request {
         QueueRequest::CancelRun { thread_id, run_id } => {
             commands::cancel_queued_run(thread_id, run_id)
@@ -137,28 +140,15 @@ pub(crate) fn queue_call(request: &QueueRequest) -> Result<QueueCall, serde_json
             run_id,
             before_run_id,
         } => commands::reorder_queued_run(thread_id, run_id, before_run_id.as_deref()),
-        QueueRequest::RemoveAnnotations(input) => {
-            return Ok(QueueCall::Rpc(
-                conn_state::ANNOTATIONS_REMOVE,
-                to_json(input),
-            ));
-        }
-        QueueRequest::UpdateAnnotation(input) => {
-            return Ok(QueueCall::Rpc(
-                conn_state::ANNOTATIONS_UPDATE,
-                to_json(input),
-            ));
-        }
-        QueueRequest::CreateAnnotation(input) => {
-            return Ok(QueueCall::Rpc(
-                conn_state::ANNOTATIONS_CREATE,
-                to_json(input.as_ref()),
-            ));
-        }
-        QueueRequest::EnqueueAnnotations(input) => {
-            return Ok(QueueCall::Rpc(
-                conn_state::ANNOTATIONS_ENQUEUE,
-                to_json(input),
+        QueueRequest::RemoveAnnotations(_)
+        | QueueRequest::UpdateAnnotation(_)
+        | QueueRequest::CreateAnnotation(_)
+        | QueueRequest::EnqueueAnnotations(_)
+        | QueueRequest::ClaimAnnotation(_)
+        | QueueRequest::CompleteAnnotation(_)
+        | QueueRequest::ReleaseAnnotation(_) => {
+            return Err(<serde_json::Error as serde::ser::Error>::custom(
+                "an annotation request is an RPC, not a command",
             ));
         }
     }?;

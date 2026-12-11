@@ -143,6 +143,20 @@ pub(super) fn open_thread_scene_with(
     thread: ThreadState,
     edit_shell: impl FnOnce(&mut conn_state::ShellState),
 ) -> (AnyWindowHandle, Tokens) {
+    let (window, tokens, _) =
+        open_thread_scene_app(ctx, theme_id, width, height, thread, edit_shell);
+    (window, tokens)
+}
+
+/// [`open_thread_scene_with`], and the app it draws.
+pub(super) fn open_thread_scene_app(
+    ctx: &mut HeadlessAppContext,
+    theme_id: &str,
+    width: f32,
+    height: f32,
+    thread: ThreadState,
+    edit_shell: impl FnOnce(&mut conn_state::ShellState),
+) -> (AnyWindowHandle, Tokens, gpui_kit::Entity<ConnApp>) {
     let theme = conn_theme::theme_by_id(theme_id)
         .unwrap_or_else(|| panic!("{theme_id} is not a built-in theme"));
     let tokens = Tokens::derive(&theme);
@@ -178,7 +192,7 @@ pub(super) fn open_thread_scene_with(
         });
     });
     settle(ctx, window);
-    (window, tokens)
+    (window, tokens, app)
 }
 
 /// Draws until nothing is left to draw.

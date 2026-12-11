@@ -978,15 +978,17 @@ impl BrowserPanel {
     pub fn sync_annotations(
         &mut self,
         annotations: Vec<AnnotationRecord>,
+        claimers: conn_state::ClaimerTitles,
         project_ready: bool,
         cx: &mut Context<'_, Self>,
     ) {
         if self.annotations.annotations == annotations
+            && self.annotations.claimers == claimers
             && self.annotations.project_ready == project_ready
         {
             return;
         }
-        self.annotations.sync(annotations, project_ready);
+        self.annotations.sync(annotations, claimers, project_ready);
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
         self.notify_overlay_annotations_changed();
         self.maybe_show_existing_pins();
@@ -1842,16 +1844,14 @@ impl BrowserPanel {
         match op.as_str() {
             "list" => {
                 let origin = self.current_origin();
-                let visible: Vec<&AnnotationRecord> = match origin.as_deref() {
-                    Some(origin) => self
-                        .annotations
-                        .annotations
-                        .iter()
-                        .filter(|r| annotation_belongs_to_origin(r, origin))
-                        .collect(),
-                    None => Vec::new(),
+                let value = match origin.as_deref() {
+                    Some(origin) => overlay_annotation_list(
+                        &self.annotations.annotations,
+                        &self.annotations.claimers,
+                        origin,
+                    ),
+                    None => serde_json::json!([]),
                 };
-                let value = serde_json::to_value(visible).unwrap_or_else(|_| serde_json::json!([]));
                 self.reply_overlay_rpc(&request_id, Ok(value));
             }
             "capture" => {
@@ -3496,6 +3496,15 @@ impl BrowserPanel {
                     });
                 })
             },
+            on_change_claim: {
+                let entity = entity.clone();
+                Rc::new(move |id, change, _, cx| {
+                    entity.update(cx, |_this, cx| {
+                        cx.emit(AnnotationAction::ChangeClaim { id, change });
+                        cx.notify();
+                    });
+                })
+            },
             on_set_confirming_remove: {
                 let entity = entity.clone();
                 Rc::new(move |confirming, _, cx| {
@@ -4106,6 +4115,31 @@ fn page_origin(raw: &str) -> Option<String> {
     Some(parsed.origin().ascii_serialization())
 }
 
+/// The overlay's `list` reply: the annotations of `origin`'s pages. An annotation in progress
+/// carries `connClaimedBy`, the title of the thread working on it, for its pin.
+fn overlay_annotation_list(
+    records: &[AnnotationRecord],
+    claimers: &conn_state::ClaimerTitles,
+    origin: &str,
+) -> serde_json::Value {
+    let records = records
+        .iter()
+        .filter(|record| annotation_belongs_to_origin(record, origin))
+        .filter_map(|record| {
+            let mut value = serde_json::to_value(record).ok()?;
+            let claimer = conn_state::annotation_claimer(record, claimers);
+            if let (Some(claimer), Some(fields)) = (claimer, value.as_object_mut()) {
+                fields.insert(
+                    "connClaimedBy".to_owned(),
+                    serde_json::Value::String(claimer),
+                );
+            }
+            Some(value)
+        })
+        .collect();
+    serde_json::Value::Array(records)
+}
+
 /// Only browser annotations belonging to `origin` are visible inside that site's overlay.
 fn annotation_belongs_to_origin(record: &AnnotationRecord, origin: &str) -> bool {
     if record.source == Some(conn_state::AnnotationRecordSource::Device) {
@@ -4415,5 +4449,68 @@ mod surface_tests {
                 _ => panic!("expected WebToolbarDetails variant for tag {tag}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overlay_list_tests {
+    use super::*;
+
+    fn record(id: &str, url: &str, status: &str, thread: Option<&str>) -> AnnotationRecord {
+        let mut record = serde_json::json!({
+            "id": id, "comment": "Fix it", "source": "browser", "url": url,
+            "projectId": "p", "number": 1, "revision": 1, "status": status,
+            "hasScreenshot": false, "createdAt": "2026-12-11T12:00:00Z",
+        });
+        if let Some(thread) = thread {
+            record["claimedByThreadId"] = serde_json::json!(thread);
+        }
+        serde_json::from_value(record).expect("a record")
+    }
+
+    #[test]
+    fn the_overlay_list_names_the_claiming_thread_of_its_origins_pins() {
+        let records = [
+            record(
+                "held",
+                "http://localhost:3000/a",
+                "in_progress",
+                Some("t-1"),
+            ),
+            record(
+                "lost",
+                "http://localhost:3000/b",
+                "in_progress",
+                Some("t-gone"),
+            ),
+            record("wait", "http://localhost:3000/c", "todo", None),
+            record("other", "https://example.com/", "in_progress", Some("t-1")),
+        ];
+        let titles = conn_state::ClaimerTitles::from([("t-1".to_owned(), "Fix it".to_owned())]);
+        let list = overlay_annotation_list(&records, &titles, "http://localhost:3000");
+        let pins: Vec<_> = list
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|pin| {
+                (
+                    pin["id"].as_str().expect("an id"),
+                    pin.get("connClaimedBy").and_then(serde_json::Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pins,
+            [
+                ("held", Some("Fix it")),
+                ("lost", Some(conn_state::UNKNOWN_CLAIMER)),
+                ("wait", None),
+            ],
+            "the origin's pins only; one in progress names its claimer"
+        );
+        assert_eq!(
+            list[0]["claimedByThreadId"], "t-1",
+            "the record keeps its fields"
+        );
     }
 }

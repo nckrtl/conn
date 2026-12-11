@@ -11,7 +11,7 @@
 
 use conn_contract::support::JsNumber;
 use conn_contract::{AnnotationCapture, AnnotationRecord, AnnotationRecordSource};
-use conn_state::{AnnotationQueueState, annotation_state};
+use conn_state::{AnnotationQueueState, ClaimerTitles, annotation_claimer, annotation_state};
 use conn_theme::{Appearance, Rgba, Tokens};
 use serde_json::{Map, Value, json};
 use std::path::Path;
@@ -430,8 +430,13 @@ fn now_ms() -> f64 {
 
 /// The pins the page draws for the file at `path`: every annotation on it that is not done,
 /// and done ones too while the panel annotates, as browser pins show. Each sits at its chart
-/// point.
-pub(super) fn pins(records: &[AnnotationRecord], path: &str, annotating: bool) -> Value {
+/// point. A pin in progress names the thread working on it (`claimedBy`).
+pub(super) fn pins(
+    records: &[AnnotationRecord],
+    claimers: &ClaimerTitles,
+    path: &str,
+    annotating: bool,
+) -> Value {
     let url = conn_state::file_annotation_url(path);
     let pins: Vec<Value> = records
         .iter()
@@ -447,7 +452,7 @@ pub(super) fn pins(records: &[AnnotationRecord], path: &str, annotating: bool) -
                 coord(at.get("y"), MAX_COORD)?,
             );
             let number = record.number.0.round() as i64;
-            Some(json!({
+            let mut pin = json!({
                 "id": record.id,
                 "number": number,
                 "state": match state {
@@ -459,7 +464,11 @@ pub(super) fn pins(records: &[AnnotationRecord], path: &str, annotating: bool) -
                 "x": point.0,
                 "y": point.1,
                 "comment": record.comment.chars().take(MAX_TEXT).collect::<String>(),
-            }))
+            });
+            if let Some(claimer) = annotation_claimer(record, claimers) {
+                pin["claimedBy"] = Value::String(claimer.chars().take(MAX_TEXT).collect());
+            }
+            Some(pin)
         })
         .collect();
     Value::Array(pins)
@@ -792,11 +801,11 @@ CLI-)CLI: done
             record("no-point", url, "todo", None),
         ];
         assert_eq!(
-            pins(&records, "docs/a.mmd", false),
+            pins(&records, &ClaimerTitles::new(), "docs/a.mmd", false),
             json!([{"id": "waiting", "number": 3, "state": "waiting", "x": 10.0, "y": 20.0,
                     "comment": "about waiting"}])
         );
-        let annotating = pins(&records, "docs/a.mmd", true);
+        let annotating = pins(&records, &ClaimerTitles::new(), "docs/a.mmd", true);
         let ids: Vec<_> = annotating
             .as_array()
             .expect("pins")
@@ -806,6 +815,37 @@ CLI-)CLI: done
         assert_eq!(ids, ["waiting", "done"]);
         // The page script carries the pins as a JS literal.
         assert!(pins_script(&annotating).starts_with("window.__connCanvas?.setPins([{"));
+    }
+
+    #[test]
+    fn a_pin_in_progress_names_the_thread_working_on_it() {
+        let url = "conn-file:docs/a.mmd";
+        let mut held = record("held", url, "in_progress", Some((10.0, 20.0)));
+        held.claimed_by_thread_id = Some("t-1".to_owned());
+        let mut gone = record("gone", url, "in_progress", Some((5.0, 5.0)));
+        gone.claimed_by_thread_id = Some("t-gone".to_owned());
+        let waiting = record("waiting", url, "todo", Some((1.0, 2.0)));
+        let titles = ClaimerTitles::from([("t-1".to_owned(), "Fix the flow".to_owned())]);
+        let pins = pins(&[held, gone, waiting], &titles, "docs/a.mmd", false);
+        let claimed: Vec<_> = pins
+            .as_array()
+            .expect("pins")
+            .iter()
+            .map(|pin| {
+                (
+                    pin["id"].as_str(),
+                    pin.get("claimedBy").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            claimed,
+            [
+                (Some("held"), Some("Fix the flow")),
+                (Some("gone"), Some(conn_state::UNKNOWN_CLAIMER)),
+                (Some("waiting"), None),
+            ]
+        );
     }
 
     #[test]

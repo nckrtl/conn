@@ -476,11 +476,6 @@ pub(crate) struct ConnApp {
     files_subscription: Option<FilesSubscription>,
     /// Live annotations queue for `annotation_subscription`.
     annotations: Vec<conn_state::AnnotationRecord>,
-    /// Pins made in new-thread drafts: they queue in the thread once it launches.
-    draft_annotation_pins: conn_state::DraftAnnotationPins,
-    /// Drafts that launched, with their thread and its connection, so a pin whose create was
-    /// still on its way at launch queues there too.
-    launched_draft_threads: HashMap<String, (String, conn_client::Connection)>,
 }
 
 impl std::fmt::Debug for ConnApp {
@@ -992,8 +987,6 @@ impl ConnApp {
             annotation_subscription: None,
             files_subscription: None,
             annotations: Vec::new(),
-            draft_annotation_pins: conn_state::DraftAnnotationPins::default(),
-            launched_draft_threads: HashMap::new(),
         };
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);

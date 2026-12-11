@@ -336,7 +336,7 @@ fn reorder_moves_rows_across_kinds() {
 }
 
 #[test]
-fn create_with_thread_and_enqueue_build_their_requests() {
+fn create_sends_no_thread_and_enqueue_keeps_its_shape() {
     let capture = crate::build_device_annotation_capture(
         "ann-9".to_owned(),
         "Fix it".to_owned(),
@@ -349,14 +349,14 @@ fn create_with_thread_and_enqueue_build_their_requests() {
             viewport_h: 100.0,
         },
     );
-    let (method, payload) = create_annotation_in_thread("proj-1", capture, THREAD)
-        .rpc()
-        .expect("RPC");
+    let (method, payload) = create_annotation("proj-1", capture).rpc().expect("RPC");
     assert_eq!(method, "annotations.create");
     assert_eq!(payload["projectId"], json!("proj-1"));
-    assert_eq!(payload["threadId"], json!(THREAD));
     assert_eq!(payload["annotation"]["id"], json!("ann-9"));
+    // Annotations queue nowhere: a create names no thread.
+    assert!(payload.get("threadId").is_none(), "{payload}");
 
+    // iOS still sends the retired enqueue; its payload keeps the contract's shape.
     let (method, payload) = enqueue_annotations("proj-1", THREAD, vec!["a".into(), "b".into()])
         .rpc()
         .expect("RPC");
@@ -368,34 +368,37 @@ fn create_with_thread_and_enqueue_build_their_requests() {
 }
 
 #[test]
-fn draft_pins_enqueue_after_launch() {
-    let mut pins = DraftAnnotationPins::default();
-    pins.add("draft-1", "proj-1", "a");
-    pins.add("draft-1", "proj-1", "b");
-    pins.add("draft-1", "proj-1", "a");
-    pins.add("draft-1", "proj-1", "c");
-    pins.remove("draft-1", "b");
-    pins.add("draft-2", "proj-2", "z");
-    assert_eq!(pins.ids("draft-1"), ["a", "c"]);
-
+fn claim_changes_build_their_requests() {
+    let rpc = |change, thread| {
+        claim_change_request("proj-1", "ann-9", change, thread)
+            .map(|request| request.rpc().expect("an annotation RPC"))
+    };
     assert_eq!(
-        pins.launched("draft-1", "thread-new"),
-        Some(enqueue_annotations(
-            "proj-1",
-            "thread-new",
-            vec!["a".into(), "c".into()]
+        rpc(ClaimChange::Claim, Some(THREAD)),
+        Some((
+            "annotations.claim",
+            json!({ "projectId": "proj-1", "id": "ann-9", "threadId": THREAD })
         ))
     );
-    assert!(pins.ids("draft-1").is_empty(), "taken at launch");
-    assert_eq!(pins.launched("draft-1", "thread-new"), None, "sent once");
-
-    pins.discard("draft-2");
-    assert_eq!(pins.launched("draft-2", "thread-other"), None);
-
-    // A pin from another project replaces the draft's pins.
-    pins.add("draft-3", "proj-1", "a");
-    pins.add("draft-3", "proj-2", "y");
-    assert_eq!(pins.ids("draft-3"), ["y"]);
+    // A claim needs a thread to hold it: a new-thread draft cannot claim.
+    assert_eq!(rpc(ClaimChange::Claim, None), None);
+    // Release and Complete act on any claim, so they send no thread.
+    for thread in [Some(THREAD), None] {
+        assert_eq!(
+            rpc(ClaimChange::Release, thread),
+            Some((
+                "annotations.release",
+                json!({ "projectId": "proj-1", "id": "ann-9" })
+            ))
+        );
+        assert_eq!(
+            rpc(ClaimChange::Complete, thread),
+            Some((
+                "annotations.complete",
+                json!({ "projectId": "proj-1", "id": "ann-9" })
+            ))
+        );
+    }
 }
 
 #[test]

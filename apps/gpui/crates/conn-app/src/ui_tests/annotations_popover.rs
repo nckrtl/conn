@@ -61,12 +61,19 @@ fn ann_id(prefix: &str, id: &str) -> gpui_kit::SharedString {
 }
 
 fn queue() -> Vec<AnnotationRecord> {
+    let mut work = record("work", 12, AnnotationStatus::InProgress, false);
+    work.claimed_by_thread_id = Some("thread-worker".to_owned());
     vec![
         record("done", 37, AnnotationStatus::Done, false),
         record("wait", 8, AnnotationStatus::Todo, false),
-        record("work", 12, AnnotationStatus::InProgress, false),
+        work,
         record("ask", 9, AnnotationStatus::Todo, true),
     ]
+}
+
+/// The title of the thread that claimed `work`.
+fn claimers() -> conn_state::ClaimerTitles {
+    conn_state::ClaimerTitles::from([("thread-worker".to_owned(), "Header fixes".to_owned())])
 }
 
 type Page = gpui_kit::WeakEntity<crate::panels::BrowserPanelHandle>;
@@ -82,7 +89,7 @@ fn mount_browser(
     cx.update(|cx| {
         let panel = app.read(cx).right_panel_for_test().clone();
         panel.update(cx, |p, cx| {
-            p.set_annotations(records, project_ready, cx);
+            p.set_annotations(records, claimers(), project_ready, cx);
         });
     });
     render_frames(cx, window);
@@ -262,7 +269,7 @@ fn done_annotations_show_a_status_dot_not_text(cx: &mut TestAppContext) {
         assert!(window.try_find_by_label("Annotation #37, Done").is_some());
         assert!(
             window
-                .try_find_by_label("Annotation #12, Working")
+                .try_find_by_label("Annotation #12, Working · Header fixes")
                 .is_some()
         );
         assert!(

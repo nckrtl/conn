@@ -90,7 +90,7 @@ let draftAt;
 const layer = document.createElement('div');
 layer.className = 'conn-pins';
 viewport.append(layer);
-function pinElement(label, state, comment) {
+function pinElement(label, state, comment, claimedBy) {
   const pin = document.createElement('div');
   pin.className = 'conn-pin';
   pin.dataset.state = state;
@@ -99,6 +99,13 @@ function pinElement(label, state, comment) {
     const note = document.createElement('div');
     note.className = 'conn-pin-note';
     note.textContent = comment;
+    // The thread working on it, while it is in progress.
+    if (claimedBy) {
+      const owner = document.createElement('div');
+      owner.className = 'conn-pin-owner';
+      owner.textContent = `Claimed by ${claimedBy}`;
+      note.append(owner);
+    }
     pin.append(note);
   }
   return pin;
@@ -129,7 +136,8 @@ function drawPins(left, top) {
 function setPins(list) {
   for (const pin of pins) pin.element.remove();
   pins = (Array.isArray(list) ? list : []).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y))
-    .map(p => ({x: p.x, y: p.y, element: pinElement(String(p.number), p.state, p.comment)}));
+    .map(p => ({x: p.x, y: p.y,
+                element: pinElement(String(p.number), p.state, p.comment, p.claimedBy)}));
   for (const pin of pins) layer.append(pin.element);
   draw();
 }

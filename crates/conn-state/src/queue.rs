@@ -1,25 +1,33 @@
 //! The thread's queue as rows: queued messages and queued annotations in one list, in the
-//! server's queue order, and the requests each row's controls send.
+//! server's queue order, and the requests each row's controls send. Also the annotation requests
+//! the desktop sends: create, remove, update and the claim controls.
 //!
-//! An annotation is a queued message (Conn Server's `annotation` runs). A row's controls map to
-//! existing calls: bin is `queued-run.cancel` for a message and `annotations.remove` for an
-//! annotation, edit is `annotations.update`, send now is the promote/steer path and the order
-//! controls are `queued-run.reorder`.
-
-use std::collections::BTreeMap;
+//! Annotations no longer queue in threads: a thread claims one (`annotations.claim`). An older
+//! server can still hold an `annotation` run, so the queue still draws one as a row. A row's
+//! controls map to existing calls: bin is `queued-run.cancel` for a message and
+//! `annotations.remove` for an annotation, edit is `annotations.update`, send now is the
+//! promote/steer path and the order controls are `queued-run.reorder`.
 
 use conn_contract::{
-    AnnotationCapture, AnnotationCreateInput, AnnotationEnqueueInput, AnnotationRecord,
-    AnnotationRemoveInput, AnnotationStatus, AnnotationUpdateInput, ChatAttachment,
+    AnnotationCapture, AnnotationClaimInput, AnnotationCompleteInput, AnnotationCreateInput,
+    AnnotationEnqueueInput, AnnotationRecord, AnnotationReleaseInput, AnnotationRemoveInput,
+    AnnotationStatus, AnnotationUpdateInput, ChatAttachment,
 };
 use serde_json::Value;
 
+use crate::annotations::ClaimChange;
 use crate::thread::{ThreadState, TimelineEntry};
 
 /// `annotations.create`.
 pub const ANNOTATIONS_CREATE: &str = "annotations.create";
-/// `annotations.enqueue`.
+/// `annotations.enqueue`. Retired: the server queues nothing for it.
 pub const ANNOTATIONS_ENQUEUE: &str = "annotations.enqueue";
+/// `annotations.claim`.
+pub const ANNOTATIONS_CLAIM: &str = "annotations.claim";
+/// `annotations.complete`.
+pub const ANNOTATIONS_COMPLETE: &str = "annotations.complete";
+/// `annotations.release`.
+pub const ANNOTATIONS_RELEASE: &str = "annotations.release";
 /// `annotations.update`.
 pub const ANNOTATIONS_UPDATE: &str = "annotations.update";
 /// `annotations.remove`.
@@ -228,8 +236,14 @@ pub enum QueueRequest {
     UpdateAnnotation(AnnotationUpdateInput),
     /// `annotations.create`.
     CreateAnnotation(Box<AnnotationCreateInput>),
-    /// `annotations.enqueue`.
+    /// `annotations.enqueue`. Retired: the server queues nothing for it.
     EnqueueAnnotations(AnnotationEnqueueInput),
+    /// `annotations.claim`.
+    ClaimAnnotation(AnnotationClaimInput),
+    /// `annotations.complete`.
+    CompleteAnnotation(AnnotationCompleteInput),
+    /// `annotations.release`.
+    ReleaseAnnotation(AnnotationReleaseInput),
 }
 
 impl QueueRequest {
@@ -248,6 +262,15 @@ impl QueueRequest {
             }
             Self::EnqueueAnnotations(input) => {
                 Some((ANNOTATIONS_ENQUEUE, conn_contract::to_json(input)))
+            }
+            Self::ClaimAnnotation(input) => {
+                Some((ANNOTATIONS_CLAIM, conn_contract::to_json(input)))
+            }
+            Self::CompleteAnnotation(input) => {
+                Some((ANNOTATIONS_COMPLETE, conn_contract::to_json(input)))
+            }
+            Self::ReleaseAnnotation(input) => {
+                Some((ANNOTATIONS_RELEASE, conn_contract::to_json(input)))
             }
             Self::CancelRun { .. }
             | Self::StartRun { .. }
@@ -353,25 +376,18 @@ pub fn move_down(thread_id: &str, rows: &[QueueRow], run_id: &str) -> Option<Que
     reorder_to(thread_id, rows, run_id, from + 1)
 }
 
-/// `annotations.create` that also queues the pin in `thread_id`. The session needs
-/// `orchestration:operate` (a create without a thread needs only `preview:operate`), or the
-/// server refuses it with `EnvironmentAuthorizationError` before writing anything. A retry of a
-/// create whose pin already queued only updates the pin; it does not queue it again.
+/// `annotations.create`: saves a pin in `project_id`. It queues nowhere; a thread claims it.
 #[must_use]
-pub fn create_annotation_in_thread(
-    project_id: &str,
-    annotation: AnnotationCapture,
-    thread_id: &str,
-) -> QueueRequest {
+pub fn create_annotation(project_id: &str, annotation: AnnotationCapture) -> QueueRequest {
     QueueRequest::CreateAnnotation(Box::new(AnnotationCreateInput {
         project_id: project_id.to_owned(),
         annotation,
-        thread_id: Some(thread_id.to_owned()),
+        thread_id: None,
     }))
 }
 
-/// `annotations.enqueue`: queues existing annotations in `thread_id`, one run each, in order.
-/// Needs `orchestration:operate`. An annotation that is done or already queued gets no run.
+/// `annotations.enqueue`. Retired: the server answers it and queues nothing. Only installed iOS
+/// builds still send it.
 #[must_use]
 pub fn enqueue_annotations(project_id: &str, thread_id: &str, ids: Vec<String>) -> QueueRequest {
     QueueRequest::EnqueueAnnotations(AnnotationEnqueueInput {
@@ -381,68 +397,36 @@ pub fn enqueue_annotations(project_id: &str, thread_id: &str, ids: Vec<String>) 
     })
 }
 
-/// Pins made in new-thread drafts, waiting for their thread. The thread's launch takes them and
-/// queues them with `annotations.enqueue`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DraftAnnotationPins {
-    by_draft: BTreeMap<String, DraftPins>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DraftPins {
-    project_id: String,
-    ids: Vec<String>,
-}
-
-impl DraftAnnotationPins {
-    /// Keeps `id` (in `project_id`) for `draft_id`. A draft holds pins of one project: a pin
-    /// from another project replaces them.
-    pub fn add(&mut self, draft_id: &str, project_id: &str, id: &str) {
-        let pins = self
-            .by_draft
-            .entry(draft_id.to_owned())
-            .or_insert_with(|| DraftPins {
-                project_id: project_id.to_owned(),
-                ids: Vec::new(),
-            });
-        if pins.project_id != project_id {
-            pins.project_id = project_id.to_owned();
-            pins.ids.clear();
-        }
-        if !pins.ids.iter().any(|known| known == id) {
-            pins.ids.push(id.to_owned());
-        }
-    }
-
-    /// Forgets a pin, as it is binned before launch.
-    pub fn remove(&mut self, draft_id: &str, id: &str) {
-        if let Some(pins) = self.by_draft.get_mut(draft_id) {
-            pins.ids.retain(|known| known != id);
-            if pins.ids.is_empty() {
-                self.by_draft.remove(draft_id);
-            }
-        }
-    }
-
-    /// The pin ids `draft_id` holds, in order.
-    #[must_use]
-    pub fn ids(&self, draft_id: &str) -> &[String] {
-        self.by_draft
-            .get(draft_id)
-            .map_or(&[], |pins| pins.ids.as_slice())
-    }
-
-    /// Forgets a discarded draft's pins.
-    pub fn discard(&mut self, draft_id: &str) {
-        self.by_draft.remove(draft_id);
-    }
-
-    /// `draft_id` launched as `thread_id`: takes its pins and returns the `annotations.enqueue`
-    /// that queues them there, or `None` without pins.
-    pub fn launched(&mut self, draft_id: &str, thread_id: &str) -> Option<QueueRequest> {
-        let pins = self.by_draft.remove(draft_id)?;
-        Some(enqueue_annotations(&pins.project_id, thread_id, pins.ids))
-    }
+/// The request for `change` to annotation `id` of `project_id`. Claim takes the claiming
+/// thread, `thread_id`, and is `None` without one (a new-thread draft has no thread yet).
+/// Release and Complete act on any claim, so they ignore it.
+#[must_use]
+pub fn claim_change_request(
+    project_id: &str,
+    id: &str,
+    change: ClaimChange,
+    thread_id: Option<&str>,
+) -> Option<QueueRequest> {
+    let project_id = project_id.to_owned();
+    let id = id.to_owned();
+    Some(match change {
+        ClaimChange::Claim => QueueRequest::ClaimAnnotation(AnnotationClaimInput {
+            project_id,
+            id,
+            thread_id: thread_id?.to_owned(),
+        }),
+        ClaimChange::Release => QueueRequest::ReleaseAnnotation(AnnotationReleaseInput {
+            project_id,
+            id,
+            summary: None,
+            question: None,
+        }),
+        ClaimChange::Complete => QueueRequest::CompleteAnnotation(AnnotationCompleteInput {
+            project_id,
+            id,
+            summary: None,
+        }),
+    })
 }
 
 #[cfg(test)]

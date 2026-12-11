@@ -826,6 +826,9 @@ impl std::fmt::Debug for SweepBlockingHook {
     }
 }
 
+/// Each connected desktop's last open-scope report, by connection, then by thread.
+type OpenScopes = HashMap<u64, HashMap<String, conn_contract::AnnotationThreadOpenScope>>;
+
 /// The annotation store. Clones share it.
 #[derive(Clone, Debug)]
 pub struct Annotations {
@@ -855,10 +858,10 @@ struct Inner {
     changes: broadcast::Sender<AnnotationChanged>,
     /// The queues that send annotations; set once at start ([`Annotations::set_runs`]).
     runs: OnceLock<Arc<dyn AnnotationRuns>>,
-    /// What each thread has open on the desktop, as last reported
+    /// What each thread has open, as each connected desktop last reported it, by connection
     /// ([`Annotations::report_open_scope`]). `None` until a desktop reports: agents then see the
     /// whole project, as before.
-    open_scopes: StdMutex<Option<HashMap<String, conn_contract::AnnotationThreadOpenScope>>>,
+    open_scopes: StdMutex<Option<OpenScopes>>,
     /// Test-only: simulate an error occurring right after `create` commits in SQLite.
     #[cfg(test)]
     fail_after_create_commit: std::sync::atomic::AtomicBool,
@@ -902,21 +905,41 @@ impl Annotations {
         }
     }
 
-    /// Takes the desktop's report of what each thread has open. It replaces the last one: a
-    /// thread left out has nothing open.
-    pub fn report_open_scope(&self, threads: Vec<conn_contract::AnnotationThreadOpenScope>) {
+    /// Takes desktop `connection`'s report of what each thread has open. It replaces that
+    /// desktop's last one: a thread it leaves out has nothing open there. Another desktop's
+    /// report stands beside it.
+    pub fn report_open_scope(
+        &self,
+        connection: u64,
+        threads: Vec<conn_contract::AnnotationThreadOpenScope>,
+    ) {
         let scopes = threads
             .into_iter()
             .map(|scope| (scope.thread_id.clone(), scope))
             .collect();
-        *self
+        self.inner
+            .open_scopes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(OpenScopes::default)
+            .insert(connection, scopes);
+    }
+
+    /// Desktop `connection` left: what it had open no longer counts. Agents still see only what
+    /// the desktops still connected have open.
+    pub fn forget_open_scope(&self, connection: u64) {
+        if let Some(scopes) = self
             .inner
             .open_scopes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(scopes);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            scopes.remove(&connection);
+        }
     }
 
-    /// What `thread_id` has open, as last reported: empty for a thread the report left out,
+    /// What `thread_id` has open on any connected desktop: empty when no report names it,
     /// `None` while no desktop has reported.
     #[must_use]
     pub fn open_scope(&self, thread_id: &str) -> Option<conn_contract::AnnotationThreadOpenScope> {
@@ -925,13 +948,16 @@ impl Annotations {
             .open_scopes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let scopes = scopes.as_ref()?;
-        Some(scopes.get(thread_id).cloned().unwrap_or_else(|| {
-            conn_contract::AnnotationThreadOpenScope {
-                thread_id: thread_id.to_owned(),
-                ..Default::default()
+        let mut open = conn_contract::AnnotationThreadOpenScope {
+            thread_id: thread_id.to_owned(),
+            ..Default::default()
+        };
+        for report in scopes.as_ref()?.values() {
+            if let Some(scope) = report.get(thread_id) {
+                open.absorb(scope, true);
             }
-        }))
+        }
+        Some(open)
     }
 
     /// Connects the thread queues. A second call is ignored.

@@ -51,9 +51,10 @@ impl AnnotationSubscription {
 /// What threads have open, as the app last showed and reported it.
 #[derive(Default)]
 pub(super) struct AnnotationScopes {
-    /// The report each environment (by its panel-owner environment id) took last, by thread.
-    /// Left out: not reported since it last connected, so the next sync reports it.
-    reported: HashMap<String, Vec<AnnotationThreadOpenScope>>,
+    /// The report each environment (by its panel-owner environment id) took last, and the
+    /// connection it went over. Left out, or over another connection: the next sync reports it,
+    /// as a new connection may reach a server that never heard it.
+    reported: HashMap<String, (Connection, Vec<AnnotationThreadOpenScope>)>,
 }
 
 /// Where a new pin goes: the connection and project of the thread (or draft) that owns the panel
@@ -243,15 +244,22 @@ impl ConnApp {
         }
         for (environment, mut threads) in by_environment {
             threads.sort_by(|a, b| a.thread_id.cmp(&b.thread_id));
-            if self.annotation_scopes.reported.get(&environment) == Some(&threads) {
-                continue;
-            }
             let Some(connection) = self.scope_connection(&environment) else {
                 continue;
             };
+            if self
+                .annotation_scopes
+                .reported
+                .get(&environment)
+                .is_some_and(|(sent_on, sent)| {
+                    sent_on.same_connection(&connection) && *sent == threads
+                })
+            {
+                continue;
+            }
             self.annotation_scopes
                 .reported
-                .insert(environment, threads.clone());
+                .insert(environment, (connection.clone(), threads.clone()));
             let payload =
                 conn_contract::to_json(&conn_contract::AnnotationOpenScopeInput { threads });
             crate::live::RT.spawn(async move {

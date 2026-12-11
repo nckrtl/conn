@@ -154,11 +154,14 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
     let annotations = store.clone();
     table.unary(
         "annotations.reportOpenScope",
-        move |_, input: AnnotationOpenScopeInput| {
-            annotations.report_open_scope(input.threads);
+        move |ctx, input: AnnotationOpenScopeInput| {
+            // This desktop's report: it replaces its last one and leaves with its connection.
+            annotations.report_open_scope(ctx.connection_id, input.threads);
             async move { Ok::<_, Failure>(json!({})) }
         },
     );
+    let annotations = store.clone();
+    table.on_disconnect(move |connection| annotations.forget_open_scope(connection));
 
     let annotations: Annotations = store;
     table.unary(
@@ -305,8 +308,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// `annotations.reportOpenScope` replaces what each thread has open: a thread the report
-    /// leaves out has nothing open. Before any report, no scope applies.
+    /// `annotations.reportOpenScope` replaces what each thread has open on that desktop: a thread
+    /// the report leaves out has nothing open there. Desktops' reports add up, and one leaves
+    /// with its connection. Before any report, no scope applies.
     #[tokio::test(flavor = "current_thread")]
     async fn report_open_scope_replaces_each_threads_scope() {
         let dir = std::env::temp_dir().join(format!(
@@ -355,6 +359,25 @@ mod tests {
         assert!(b.covers(Some("conn-file:docs/a.mmd"), false));
         assert!(b.covers(None, true));
         assert!(store.open_scope("t-c").expect("reported").is_empty());
+
+        // Another desktop's report stands beside this one's, and leaves with its connection.
+        let other_desktop = CallContext {
+            connection_id: 7,
+            ..CallContext::default()
+        };
+        report(
+            other_desktop,
+            json!({"threads": [{"threadId": "t-a", "origins": [], "files": ["docs/b.mmd"]}]}),
+        )
+        .await
+        .expect("second desktop");
+        let a = store.open_scope("t-a").expect("reported");
+        assert!(a.covers(Some("http://localhost:3000/x"), false));
+        assert!(a.covers(Some("conn-file:docs/b.mmd"), false));
+        table.disconnect(7);
+        let a = store.open_scope("t-a").expect("still reported");
+        assert!(a.covers(Some("http://localhost:3000/x"), false));
+        assert!(!a.covers(Some("conn-file:docs/b.mmd"), false));
 
         report(CallContext::default(), json!({"threads": []}))
             .await

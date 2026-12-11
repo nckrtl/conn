@@ -86,8 +86,9 @@ clears it. Not done yet: the GPUI and iPhone clients still build their own promp
 **Annotations scoped to what a thread has open (2026-12-11):** the desktop reports, with
 `annotations.reportOpenScope` (`preview:operate`), what each thread has open: its browser tabs'
 origins (`scheme://host[:port]`), the project files open in its Files panel and whether its
-Device panel is open. Each report replaces the last; a thread it leaves out has nothing open.
-The report lives in memory. `annotations_list` and `annotations_claim` return only annotations
+Device panel is open. Each report replaces that desktop's last one; a thread it leaves out has
+nothing open there. Desktops' reports add up, and a desktop's report leaves with its connection.
+The reports live in memory. `annotations_list` and `annotations_claim` return only annotations
 the caller has open, with its parents' scope for a sub-agent (files only from the same
 project). A claim by id of an annotation that is not open is refused. Until a desktop reports
 (an older desktop, or right after a restart), the whole project counts, as before.

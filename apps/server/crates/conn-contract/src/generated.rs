@@ -10457,8 +10457,9 @@ pub struct AnnotationThreadOpenScope {
 }
 
 /// Conn: `annotations.reportOpenScope`. What each of this server's threads has open on the
-/// desktop. It replaces the last report: a thread left out has nothing open. Agents list and
-/// claim only annotations their thread (or the thread they work for) has open.
+/// calling desktop. It replaces that desktop's last report: a thread left out has nothing open
+/// there. Desktops' reports add up, and one leaves with its connection. Agents list and claim
+/// only annotations their thread (or the thread they work for) has open.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationOpenScopeInput {

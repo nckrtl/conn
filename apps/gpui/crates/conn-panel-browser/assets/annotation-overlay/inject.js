@@ -242,10 +242,9 @@ function connTopMutated(records) {
 }
 function connTopLayerChanged(event) {
   if (event.target === connTopHost) return;
-  // Closing and re-opening in one task can coalesce toggle events without a scan of the closed
-  // state. Forget the old entry order so the next scan raises the host above the re-opened layer.
-  if (event.type === "beforetoggle" || event.type === "toggle" || event.type === "close")
-    connTopSeen.delete(event.target);
+  // A same-task re-open needs a new entry order even if no scan saw the layer closed.
+  // The queued toggle and close events can arrive after placement has already used that order.
+  if (event.type === "beforetoggle" && event.newState === "open") connTopSeen.delete(event.target);
   connTopSchedule();
 }
 // The document's observer and listeners do not reach into a shadow root, and `toggle` and `close`

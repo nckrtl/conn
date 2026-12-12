@@ -71,10 +71,27 @@ export function extractOrbitErrorMessage(parsed: unknown, status: number): strin
   return `Orbit Gateway returned ${status}`;
 }
 
+/** The Gateway error envelope's `error.code`, such as `peer.identity_unknown`, or `null`. */
+export function extractOrbitErrorCode(parsed: unknown): string | null {
+  if (!parsed || typeof parsed !== "object") return null;
+  const error = (parsed as { error?: unknown }).error;
+  if (!error || typeof error !== "object") return null;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && code.trim() ? code : null;
+}
+
+export interface OrbitGatewayResult<T> {
+  status: number;
+  body: T | null;
+  error: string | null;
+  /** The Gateway error code of a failed answer, when it sent one. */
+  code: string | null;
+}
+
 export async function orbitGatewayGet<T = unknown>(
   bridge: ConnPanelBridgeConfig,
   url: string,
-): Promise<{ status: number; body: T | null; error: string | null }> {
+): Promise<OrbitGatewayResult<T>> {
   const res = await fetch(`${bridge.url}/api/send`, {
     method: "POST",
     headers: {
@@ -89,7 +106,7 @@ export async function orbitGatewayGet<T = unknown>(
     }),
   });
   if (!res.ok) {
-    return { status: res.status, body: null, error: `Bridge error (${res.status})` };
+    return { status: res.status, body: null, error: `Bridge error (${res.status})`, code: null };
   }
   const reply = (await res.json()) as {
     error?: string | null;
@@ -97,7 +114,7 @@ export async function orbitGatewayGet<T = unknown>(
     body: string;
   };
   if (reply.error) {
-    return { status: reply.status || 0, body: null, error: reply.error };
+    return { status: reply.status || 0, body: null, error: reply.error, code: null };
   }
   let parsed: T | null = null;
   try {
@@ -110,9 +127,10 @@ export async function orbitGatewayGet<T = unknown>(
       status: reply.status,
       body: parsed,
       error: extractOrbitErrorMessage(parsed, reply.status),
+      code: extractOrbitErrorCode(parsed),
     };
   }
-  return { status: reply.status, body: parsed, error: null };
+  return { status: reply.status, body: parsed, error: null, code: null };
 }
 
 export async function dispatchHostAction(

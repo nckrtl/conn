@@ -2,40 +2,76 @@
 
 :root {
   color-scheme: dark;
+
+  /* Dark Ocean defaults; the host overrides them live through window.__connPanel.setTheme. */
   --background: #161a1e;
   --foreground: #fbfcfd;
-  --muted: #1e2328;
-  --muted-foreground: #9b9fa4;
-  --card: #121519;
+  --muted: #1c2125;
+  --muted-foreground: #9a9c9f;
+  --card: #0d0f12;
   --card-foreground: #fbfcfd;
-  --popover: #2a2f35;
+  --popover: #323436;
   --popover-foreground: #fbfcfd;
-  --secondary: #262c33;
+  --secondary: #252a30;
   --secondary-foreground: #fbfcfd;
-  --border: #2b2e32;
-  --ring: #a8b7ca;
-  --primary: #b6c5d7;
-  --primary-foreground: #1b1d20;
-  --accent: #353c45;
+  --border: #23272b;
+  --ring: #a0b3c8;
+  --primary: #aabed3;
+  --primary-foreground: #191b1e;
+  --accent: #32383f;
   --accent-foreground: #fbfcfd;
-  --destructive: #ef4444;
-  --destructive-foreground: #f87171;
-  --success: #10b981;
-  --success-foreground: #34d399;
-  --warning: #f59e0b;
-  --warning-foreground: #fbbf24;
-  --info: #3b82f6;
-  --info-foreground: #60a5fa;
-  --merged: color-mix(in srgb, var(--info-foreground) 48%, var(--destructive));
-  --code-background: #0d0f12;
+  --destructive: #fb414a;
+  --destructive-foreground: #ff6467;
+  --success: #00bc7d;
+  --success-foreground: #00d492;
+  --warning: #fe9a00;
+  --warning-foreground: #ffb900;
+  --info: #2b7fff;
+  --info-foreground: #51a2ff;
+  --code-background: #191b1e;
   --shell-field: #25292d;
   --shell-control: #272b2e;
   --shell-divider: #2b2e32;
   --radius: 0.5rem;
+
+  /* Native tokens the host does not push: derived as conn-theme derives them. */
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 92%, var(--foreground));
+  --shell-highlight: color-mix(in srgb, var(--foreground) 8%, transparent);
+
+  /* Tasks surfaces, the native `TasksSurfaceColors::from_tokens` formulas. The panel background
+     is the shell card (`--background`). */
+  --tasks-card: var(--shell-control);
+  --tasks-card-hover: color-mix(in oklab, var(--shell-control) 95%, var(--foreground));
+  --tasks-lane: color-mix(in srgb, var(--shell-control) 40%, var(--background));
+  --tasks-chart-grid: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
+  --tasks-popover-rule: color-mix(in oklab, var(--popover) 80%, var(--foreground));
+  --tasks-merged: color-mix(in srgb, var(--info-foreground) 52%, var(--destructive));
+  /* Dark cards have no ring, as in the native panel. */
+  --tasks-card-ring: transparent;
+  --tasks-card-edge: transparent;
+  --tasks-claude: #d97757;
+  --diff-added: var(--success);
+  --diff-removed: var(--destructive);
+
+  /* `dropdown-glass` menu shadow (dark). */
+  --tasks-menu-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.8);
 }
 
 :root[data-appearance="light"] {
   color-scheme: light;
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
+  --shell-highlight: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --tasks-menu-shadow: 0 16px 40px -18px rgb(0 0 0 / 0.55);
+
+  /* Light themes put the shell control and the shell card a shade apart, so the native fills
+     alone leave cards and lanes invisible. Light follows the Conn web board the native panel was
+     ported from (`TasksPanel.tsx`, `TASK_CARD_FACE_CLASS`): lanes tinted by the 60% highlight,
+     cards on the shell card with a divider ring and a lighter top edge. */
+  --tasks-lane: color-mix(in srgb, var(--foreground) 3.6%, var(--background));
+  --tasks-card: var(--background);
+  --tasks-card-hover: color-mix(in srgb, var(--background) 70%, var(--tasks-lane));
+  --tasks-card-ring: var(--shell-divider);
+  --tasks-card-edge: color-mix(in oklab, var(--shell-divider) 96.5%, white);
 }
 
 @theme inline {
@@ -67,10 +103,30 @@
   --color-shell-field: var(--shell-field);
   --color-shell-control: var(--shell-control);
   --color-shell-divider: var(--shell-divider);
+  --color-shell-divider-header: var(--shell-divider-header);
+  --color-shell-highlight: var(--shell-highlight);
+  --color-tasks-card: var(--tasks-card);
+  --color-tasks-card-hover: var(--tasks-card-hover);
+  --color-tasks-lane: var(--tasks-lane);
+  --color-tasks-chart-grid: var(--tasks-chart-grid);
+  --color-tasks-popover-rule: var(--tasks-popover-rule);
+  --color-tasks-merged: var(--tasks-merged);
+  --color-diff-added: var(--diff-added);
+  --color-diff-removed: var(--diff-removed);
+
   --font-sans:
     -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  /* conn-ui MONO_FONT is JetBrains Mono. */
   --font-mono:
     "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Native chrome sizes: UI 13/20, XS 12/16, SM 14/20. */
+  --text-ui: 0.8125rem;
+  --text-ui--line-height: 1.25rem;
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
 }
 
 html,
@@ -84,25 +140,164 @@ body,
   color: var(--foreground);
   font-family: var(--font-sans);
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
 }
 
-.markdown-brief p { margin: 0.35rem 0; }
-.markdown-brief ul, .markdown-brief ol { margin: 0.35rem 0; padding-left: 1.25rem; }
-.markdown-brief ul { list-style-type: disc; }
-.markdown-brief ol { list-style-type: decimal; }
+@layer base {
+  * {
+    border-color: var(--shell-divider);
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--ring) 70%, transparent);
+    outline-offset: -2px;
+  }
+}
+
+/* Subtle overlay-like scrollbars, as GPUI draws them. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground) 26%, transparent);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted-foreground) 46%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Brief Markdown: Conn's chat Markdown, with headings kept at body size (`TaskDetail.tsx`). */
+.markdown-brief {
+  font-size: 14px;
+  line-height: 22px;
+  color: color-mix(in srgb, var(--foreground) 90%, transparent);
+  overflow-wrap: anywhere;
+}
+.markdown-brief > :first-child {
+  margin-top: 0;
+}
+.markdown-brief > :last-child {
+  margin-bottom: 0;
+}
+.markdown-brief p,
+.markdown-brief ul,
+.markdown-brief ol,
+.markdown-brief pre,
+.markdown-brief blockquote,
+.markdown-brief table {
+  margin: 0 0 12px;
+}
+.markdown-brief :is(h1, h2, h3, h4, h5, h6) {
+  margin: 18px 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.markdown-brief ul,
+.markdown-brief ol {
+  padding-left: 20px;
+}
+.markdown-brief ul {
+  list-style: disc;
+}
+.markdown-brief ol {
+  list-style: decimal;
+}
+.markdown-brief li + li {
+  margin-top: 4px;
+}
+.markdown-brief li::marker {
+  color: var(--muted-foreground);
+}
+.markdown-brief strong {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.markdown-brief a {
+  color: var(--info-foreground);
+  text-decoration: none;
+  cursor: pointer;
+}
+.markdown-brief a:hover {
+  text-decoration: underline;
+}
 .markdown-brief code {
   font-family: var(--font-mono);
   font-size: 12px;
-  background: var(--code-background);
-  padding: 0.1rem 0.3rem;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  padding: 1px 5px;
   border-radius: 4px;
 }
 .markdown-brief pre {
   background: var(--code-background);
-  padding: 0.6rem 0.75rem;
-  border-radius: 6px;
+  border: 1px solid var(--shell-divider);
+  padding: 10px 12px;
+  border-radius: 8px;
   overflow-x: auto;
-  margin: 0.5rem 0;
+  line-height: 18px;
 }
-.markdown-brief pre code { background: transparent; padding: 0; }
+.markdown-brief pre code {
+  background: transparent;
+  padding: 0;
+}
+.markdown-brief blockquote {
+  border-left: 2px solid var(--shell-divider-header);
+  padding-left: 12px;
+  color: var(--muted-foreground);
+}
+.markdown-brief hr {
+  border: 0;
+  border-top: 1px solid var(--shell-divider);
+  margin: 16px 0;
+}
+.markdown-brief table {
+  border-collapse: collapse;
+  font-size: 13px;
+  display: block;
+  overflow-x: auto;
+}
+.markdown-brief :is(th, td) {
+  border: 1px solid var(--shell-divider);
+  padding: 4px 8px;
+  text-align: left;
+}
+.markdown-brief th {
+  font-weight: 500;
+  background: color-mix(in srgb, var(--foreground) 4%, transparent);
+}
+.markdown-brief input[type="checkbox"] {
+  margin-right: 6px;
+  accent-color: var(--primary);
+}
+
+@keyframes tasks-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tasks-spin {
+  animation: tasks-spin 0.9s linear infinite;
+}

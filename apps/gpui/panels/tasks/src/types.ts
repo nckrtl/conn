@@ -64,7 +64,8 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
-export type TaskLane = "attention" | "in_progress" | "review" | "backlog" | "done";
+/** Board lanes, in board order (native `TaskLane::ALL`): a view over Orbit statuses. */
+export type TaskLane = "backlog" | "todo" | "in_progress" | "done";
 
 export type SubtaskStatus =
   | "todo"
@@ -113,10 +114,12 @@ export interface TaskWorkspace {
   conn_environment_id?: string | null;
 }
 
+export type PullRequestState = "open" | "merged" | "closed";
+
 export interface TaskPullRequest {
   number: number;
   url: string;
-  state?: "open" | "merged" | "closed" | null;
+  state?: PullRequestState | null;
 }
 
 export interface SubtaskCounts {
@@ -211,9 +214,15 @@ export interface InsightsSummary {
 }
 
 export interface InsightsBucket {
+  /** `YYYY-MM-DD` for a day, the ISO start of the hour for an hour. */
   date: string;
-  merged?: number;
+  merged: number;
   values: InsightsSummary;
+}
+
+export interface InsightsWeek {
+  week_start: string;
+  tokens_per_merged_pr?: number | null;
 }
 
 export interface InsightsBreakdownRow {
@@ -229,6 +238,8 @@ export interface TaskInsights {
   period: InsightsPeriod;
   current: InsightsSummary;
   previous: InsightsSummary;
+  /** The last 12 weeks, oldest first, whatever the period. */
+  weekly: InsightsWeek[];
   daily: InsightsBucket[];
   hourly: InsightsBucket[];
   by_model: InsightsBreakdownRow[];
@@ -241,3 +252,5 @@ export interface BoardSettings {
 }
 
 export type TasksLiveStatus = "connecting" | "live" | "polling";
+
+export type TasksDetailTab = "brief" | "subtasks" | "agents";

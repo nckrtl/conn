@@ -24,7 +24,7 @@
           "query": { "type": "string" },
           "lane": {
             "type": "string",
-            "enum": ["attention", "in_progress", "review", "backlog", "done"]
+            "enum": ["backlog", "todo", "in_progress", "done"]
           }
         }
       }

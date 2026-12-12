@@ -134,6 +134,8 @@ export function App() {
         setDetail(null);
         setDetailError(result.error);
         stateRef.current.detail = null;
+        // An in-flight detail read must not bring the revoked task back.
+        detailReqIdRef.current += 1;
       }
       settle(effect.clearTasks ? [] : null);
       return;
@@ -221,6 +223,8 @@ export function App() {
   }, []);
 
   const showBoard = useCallback(() => {
+    // A detail read still in flight must not reopen the task.
+    detailReqIdRef.current += 1;
     setNavigation(null);
     setDetail(null);
     setDetailError(null);

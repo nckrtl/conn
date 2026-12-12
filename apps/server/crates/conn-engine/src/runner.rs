@@ -15,8 +15,8 @@ use std::{
 use conn_contract::{ProviderThread, ProviderTurnId, from_json, to_json};
 use conn_provider::{
     EnsureThreadInput, InterruptInput, OpenSessionInput, ProviderEvent, ResumeThreadInput,
-    RuntimePolicy, RuntimeRequestResponse, Session, SteerInput, SteerStatus, ThreadDisposition,
-    TurnInput, TurnMessage, TurnStatus,
+    RetryRestartLoadInput, RuntimePolicy, RuntimeRequestResponse, Session, SteerInput, SteerStatus,
+    ThreadDisposition, TurnInput, TurnMessage, TurnStatus,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -1187,19 +1187,35 @@ impl Inner {
                     &model_selection,
                     &runtime_policy,
                 );
+                let restart_source_run_id = context.run["restartContinuationOfRunId"]
+                    .as_str()
+                    .map(str::to_owned);
+                if let Some(source_run_id) = &restart_source_run_id {
+                    live.session
+                        .retry_restart_load(RetryRestartLoadInput {
+                            provider_thread: stored.clone(),
+                            run_id: source_run_id.as_str().into(),
+                            retry_run_id: run_id.into(),
+                        })
+                        .await;
+                }
                 if lock(&live.loaded_key).as_deref() == Some(key.as_str()) {
                     stored
                 } else {
-                    match live
-                        .session
-                        .resume_thread(ResumeThreadInput {
-                            provider_thread: stored.clone(),
-                            thread_id: Some(thread_id.into()),
-                            model_selection: Some(model_selection.clone()),
-                            runtime_policy: Some(runtime_policy.clone()),
-                        })
-                        .await
-                    {
+                    let resume_input = ResumeThreadInput {
+                        provider_thread: stored.clone(),
+                        thread_id: Some(thread_id.into()),
+                        model_selection: Some(model_selection.clone()),
+                        runtime_policy: Some(runtime_policy.clone()),
+                    };
+                    let resumed = if restart_source_run_id.is_some() {
+                        live.session
+                            .resume_restart_thread(resume_input, run_id.into())
+                            .await
+                    } else {
+                        live.session.resume_thread(resume_input).await
+                    };
+                    match resumed {
                         Ok(resumed) => {
                             *lock(&live.loaded_key) = Some(thread_load_key(
                                 live.session.as_ref(),

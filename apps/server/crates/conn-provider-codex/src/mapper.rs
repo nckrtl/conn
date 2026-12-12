@@ -36,6 +36,7 @@ mod rate_limits;
 mod retries;
 pub use goals::{
     GoalCommand, describe as describe_goal, objective_too_long, parse_command, provider_goal,
+    with_restart_goal_context,
 };
 use subagents::{Selection, Sub};
 
@@ -416,9 +417,10 @@ fn push_event(out: &mut Vec<Out>, mut value: Value) {
         "provider_thread.updated" => take(&mut value, "providerThread")
             .map(|provider_thread| ProviderEvent::ProviderThreadUpdated { provider_thread }),
         "app_thread.created" => {
+            let create_only = value.get("createOnly").and_then(Value::as_bool);
             take(&mut value, "appThread").map(|app_thread| ProviderEvent::AppThreadCreated {
                 app_thread,
-                create_only: None,
+                create_only,
             })
         }
         _ => {

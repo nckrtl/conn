@@ -432,10 +432,15 @@ pub(crate) fn prepare_profile(
         .map_err(|_| PROFILE_SETTINGS_FAILED)
 }
 
-/// The enabled servers of the profile's `config/mcp_config.json` (linked from
-/// `~/.gemini`), for `waitForAntigravityProfileMcpServers`; empty when it is absent or invalid.
-pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(profile.join("config").join("mcp_config.json")) else {
+/// `agy` reads only the first manifest present, and skips the plugin when that one does not parse.
+const ANTIGRAVITY_PLUGIN_MANIFEST_PATHS: &[&[&str]] = &[
+    &[".antigravity-plugin", "plugin.json"],
+    &[".gemini-plugin", "plugin.json"],
+    &["plugin.json"],
+];
+
+fn read_enabled_mcp_names(config_file: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(config_file) else {
         return Vec::new();
     };
     let Ok(config) = serde_json::from_str::<Value>(&text) else {
@@ -456,6 +461,94 @@ pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
         .filter(|(_, server)| server["disabled"] != true)
         .map(|(name, _)| name.clone())
         .collect()
+}
+
+fn read_plugin_preferences(config_file: &Path) -> std::collections::HashMap<String, Option<bool>> {
+    let Ok(text) = std::fs::read_to_string(config_file) else {
+        return std::collections::HashMap::new();
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&text) else {
+        return std::collections::HashMap::new();
+    };
+    let Some(plugins) = config.get("plugins").and_then(Value::as_object) else {
+        return std::collections::HashMap::new();
+    };
+    if plugins
+        .values()
+        .any(|p| !p.is_object() || !(p["enabled"].is_null() || p["enabled"].is_boolean()))
+    {
+        return std::collections::HashMap::new();
+    }
+    plugins
+        .iter()
+        .map(|(name, entry)| (name.clone(), entry["enabled"].as_bool()))
+        .collect()
+}
+
+/// `agy` skips a plugin without a manifest, with one that does not parse, or with
+/// `"disabled": true` unless `config.json` enables it.
+fn is_antigravity_plugin_loaded(plugin_dir: &Path, enabled: Option<bool>) -> bool {
+    if enabled == Some(false) {
+        return false;
+    }
+    for segments in ANTIGRAVITY_PLUGIN_MANIFEST_PATHS {
+        let mut manifest_path = plugin_dir.to_path_buf();
+        for segment in *segments {
+            manifest_path.push(segment);
+        }
+        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+            continue;
+        };
+        let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        let Ok(manifest) = serde_json::from_str::<Value>(trimmed) else {
+            return false;
+        };
+        let Some(obj) = manifest.as_object() else {
+            return false;
+        };
+        let disabled = match obj.get("disabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return false,
+        };
+        return !disabled || enabled == Some(true);
+    }
+    false
+}
+
+/// The enabled servers of the profile's `config/mcp_config.json` (linked from `~/.gemini`) and
+/// enabled plugins (`config/plugins/<name>/mcp_config.json`, reported by `agy` as
+/// `<plugin>_<server>`), for `waitForAntigravityProfileMcpServers` and session deduplication;
+/// empty when absent or invalid.
+pub(crate) fn profile_mcp_servers(profile: &Path) -> Vec<String> {
+    let config_dir = profile.join("config");
+    let mut names = read_enabled_mcp_names(&config_dir.join("mcp_config.json"));
+
+    let plugins_dir = config_dir.join("plugins");
+    let Ok(entries) = std::fs::read_dir(&plugins_dir) else {
+        return names;
+    };
+    let mut plugins: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    if plugins.is_empty() {
+        return names;
+    }
+    plugins.sort();
+    let plugin_preferences = read_plugin_preferences(&config_dir.join("config.json"));
+    for plugin in plugins {
+        let plugin_dir = plugins_dir.join(&plugin);
+        let enabled = plugin_preferences.get(&plugin).copied().flatten();
+        if !is_antigravity_plugin_loaded(&plugin_dir, enabled) {
+            continue;
+        }
+        // agy reports a plugin's server as `<plugin>_<server>` in GetMcpServerStates.
+        for server in read_enabled_mcp_names(&plugin_dir.join("mcp_config.json")) {
+            names.push(format!("{plugin}_{server}"));
+        }
+    }
+    names
 }
 
 /// T3's `profileMcpLogFile`: `antigravity-acp/log/acp-server-t3-<uuid>.log` in the profile, one
@@ -3131,6 +3224,84 @@ mod tests {
         assert!(std::fs::read_link(&linked).is_err());
         assert!(profile_mcp_servers(&profile).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// T3 #51392 and #51783: plugin MCP servers are reported as `<plugin>_<server>`, and plugins
+    /// that `agy` skips (no manifest, unparseable first manifest, disabled without override, or
+    /// disabled in `config.json`) are excluded.
+    #[test]
+    fn profile_mcp_servers_reads_enabled_plugins_and_skips_unloaded_ones() {
+        let profile = std::env::temp_dir().join(format!(
+            "agy-plugin-mcp-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        let plugins = profile.join("config/plugins");
+        let mcp_json =
+            r#"{"mcpServers":{"srv":{"command":"x"},"off":{"command":"y","disabled":true}}}"#;
+
+        let add_plugin = |name: &str, manifest_rel: Option<&str>, manifest_body: Option<&str>| {
+            let dir = plugins.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mcp_config.json"), mcp_json).unwrap();
+            if let (Some(rel), Some(body)) = (manifest_rel, manifest_body) {
+                let path = dir.join(rel);
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(path, body).unwrap();
+            }
+        };
+
+        add_plugin("on", Some("plugin.json"), Some(r#"{"name":"on"}"#));
+        add_plugin(
+            "shipoff",
+            Some("plugin.json"),
+            Some(r#"{"name":"shipoff","disabled":true}"#),
+        );
+        add_plugin(
+            "reenabled",
+            Some("plugin.json"),
+            Some(r#"{"name":"reenabled","disabled":true}"#),
+        );
+        add_plugin(
+            "useroff",
+            Some("plugin.json"),
+            Some(r#"{"name":"useroff"}"#),
+        );
+        add_plugin("nomanifest", None, None);
+        // First manifest present is invalid: agy skips the plugin even if plugin.json is valid.
+        add_plugin(
+            "badfirst",
+            Some(".antigravity-plugin/plugin.json"),
+            Some("{invalid"),
+        );
+        std::fs::write(
+            plugins.join("badfirst/plugin.json"),
+            r#"{"name":"badfirst"}"#,
+        )
+        .unwrap();
+        add_plugin(
+            "bom",
+            Some(".gemini-plugin/plugin.json"),
+            Some("\u{FEFF}{\"name\":\"bom\"}"),
+        );
+
+        std::fs::write(
+            profile.join("config/config.json"),
+            r#"{"plugins":{"reenabled":{"enabled":true},"useroff":{"enabled":false}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            profile_mcp_servers(&profile),
+            vec![
+                "bom_srv".to_owned(),
+                "on_srv".to_owned(),
+                "reenabled_srv".to_owned(),
+            ]
+        );
+        std::fs::remove_dir_all(&profile).unwrap();
     }
 
     #[test]

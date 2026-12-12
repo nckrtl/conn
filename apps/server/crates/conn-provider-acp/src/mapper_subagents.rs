@@ -302,8 +302,12 @@ impl<E: Env> Mapper<E> {
             }
         } else {
             // Empty-prompt hydration must match existing lineage; only spawn ACKs create it.
+            // Antigravity keeps the normal tool call visible (`suppress_normal_tool: false`) while
+            // still registering its detached subagent for model/lifecycle tracking.
             let hydration_only = update.prompt.is_empty() && update.title.is_none();
-            if hydration_only || !update.suppress_normal_tool {
+            if hydration_only
+                || (!update.suppress_normal_tool && self.flavor.driver != "antigravity")
+            {
                 return;
             }
         }
@@ -1139,6 +1143,39 @@ impl<E: Env> Mapper<E> {
             .filter(|(_, s)| crate::grok_background::subagent_status_blocks_settlement(s.status()))
             .map(|(key, _)| key.clone())
             .collect()
+    }
+
+    pub(crate) fn update_subagent_models(&mut self, models: &HashMap<String, String>) -> Vec<Out> {
+        let mut out = Vec::new();
+        if models.is_empty() {
+            return out;
+        }
+        let now = self.env.now();
+        let mut updated = Vec::new();
+        if let Some(turn) = self.turn.as_mut() {
+            for (native_task_id, subagent) in &mut turn.subagents.list {
+                let Some(model) = models
+                    .get(native_task_id)
+                    .map(|m| m.trim())
+                    .filter(|m| !m.is_empty())
+                else {
+                    continue;
+                };
+                if subagent.task["model"].as_str() == Some(model) {
+                    continue;
+                }
+                set(&mut subagent.task, "model", json!(model));
+                set(&mut subagent.task, "updatedAt", json!(now));
+                updated.push(subagent.task.clone());
+            }
+        }
+        for task in updated {
+            self.event(
+                json!({"type": "subagent.updated", "subagent": task}),
+                &mut out,
+            );
+        }
+        out
     }
 
     pub(crate) fn idle_recorded_children(&mut self, active: &[String]) -> Vec<Out> {

@@ -66,8 +66,8 @@ export function formatDiffCount(value: number): string {
  * with an optional fraction and a `Z` or `±HH:MM` offset. A date-time without an offset reads as
  * UTC, as in the native parser. `null` for anything else.
  */
-export function parseDateMs(text: string | null | undefined): number | null {
-  if (!text) return null;
+export function parseDateMs(text: unknown): number | null {
+  if (typeof text !== "string" || !text) return null;
   const trimmed = text.trim();
   if (!/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(trimmed)) {
     return null;
@@ -84,7 +84,7 @@ export function formatIsoMs(ms: number): string {
 }
 
 /** Relative label (`formatRelativeTimeLabel`): just now, `12m ago`, `5h ago`, `2d ago`. */
-export function formatRelativeTimeLabel(iso: string | null | undefined, nowMs: number): string {
+export function formatRelativeTimeLabel(iso: unknown, nowMs: number): string {
   const atMs = parseDateMs(iso);
   if (atMs === null) return "";
   const seconds = Math.floor(Math.max(0, nowMs - atMs) / 1000);
@@ -97,7 +97,8 @@ export function formatRelativeTimeLabel(iso: string | null | undefined, nowMs: n
 }
 
 /** Short axis / tooltip label: `YYYY-MM-DD` → `18 Nov`, ISO timestamp → `10:00`. */
-export function formatChartDateLabel(date: string): string {
+export function formatChartDateLabel(date: unknown): string {
+  if (typeof date !== "string") return "";
   const tIndex = date.indexOf("T");
   if (tIndex >= 0) {
     const hhmm = date.slice(tIndex + 1, tIndex + 6);

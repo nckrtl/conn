@@ -3,11 +3,16 @@
 // `decode_tasks_page`, `decode_omega_insights`) and `client.rs` (`hydrate_workspaces`).
 
 import type {
+  Deliverable,
   InsightsPeriod,
   ProjectTaskInsights,
+  Subtask,
   SubtaskCounts,
+  SubtaskStatus,
+  TaskAgent,
   TaskAttention,
   TaskDetail,
+  TaskMetrics,
   TaskInsights,
   TaskStatus,
   TaskSummary,
@@ -111,7 +116,111 @@ export function decodeTaskRow(row: unknown): TaskSummary | null {
   if (value.pull_request != null && !isObject(value.pull_request)) return null;
   if (isObject(value.workspace) && unknownLiteral(value.workspace.power_state, POWER_STATES)) return null;
   if (value.instance_id != null && !isInteger(value.instance_id)) return null;
+  // `created_at` / `updated_at` are `null_default` strings and `last_activity_at` an optional
+  // string: absent or null is fine, any other type puts the row off the contract.
+  for (const key of ["created_at", "updated_at", "last_activity_at"]) {
+    if (value[key] != null && typeof value[key] !== "string") return null;
+  }
   return value as unknown as TaskSummary;
+}
+
+const SUBTASK_STATUSES: ReadonlySet<string> = new Set([
+  "todo",
+  "reserved",
+  "running",
+  "reviewing",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+/** A Rust `null_default` string: absent or null reads as empty; other types read as empty too. */
+function textOrEmpty(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+/** One deliverable (`id`, `type`, `description` required), or `null` when it is off the contract. */
+function decodeDeliverable(raw: unknown): Deliverable | null {
+  if (!isObject(raw)) return null;
+  if (typeof raw.id !== "string" || typeof raw.type !== "string" || typeof raw.description !== "string") return null;
+  return raw as unknown as Deliverable;
+}
+
+/** `null_default` deliverables: absent or null is empty; one off the contract fails the list. */
+function decodeDeliverables(raw: unknown): Deliverable[] | null {
+  if (raw == null) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: Deliverable[] = [];
+  for (const item of raw) {
+    const decoded = decodeDeliverable(item);
+    if (!decoded) return null;
+    out.push(decoded);
+  }
+  return out;
+}
+
+/**
+ * One subtask, as `RawSubtask` reads it: `id`, `position` and `title` are required; the brief,
+ * deliverables and metrics default when absent or null; an unknown status or attention reads as
+ * an unknown state. Orbit records no per-subtask line delta, so line counts are dropped. `null`
+ * when it is off the contract.
+ */
+export function decodeSubtask(raw: unknown): Subtask | null {
+  if (!isObject(raw)) return null;
+  if (!isInteger(raw.id) || !isInteger(raw.position) || typeof raw.title !== "string") return null;
+  const deliverables = decodeDeliverables(raw.deliverables);
+  if (!deliverables) return null;
+  const attentionKnown = !unknownAttention(raw.attention);
+  const status =
+    attentionKnown && typeof raw.status === "string" && SUBTASK_STATUSES.has(raw.status)
+      ? (raw.status as SubtaskStatus)
+      : "unknown";
+  const metrics = isObject(raw.metrics) ? (raw.metrics as TaskMetrics) : {};
+  return {
+    id: raw.id,
+    position: raw.position,
+    title: raw.title,
+    brief: textOrEmpty(raw.brief),
+    deliverables,
+    status,
+    attention: attentionKnown ? ((raw.attention ?? null) as TaskAttention | null) : null,
+    current_implementer_agent_id: isInteger(raw.current_implementer_agent_id) ? raw.current_implementer_agent_id : null,
+    metrics: { ...metrics, lines_added: null, lines_deleted: null },
+  };
+}
+
+/**
+ * One task detail (`{ data: task }`), as `try_decode_task_detail` reads it: the list row rules,
+ * then the brief, subtasks (in position order), deliverables and agents. `null` when the task or
+ * one of its subtasks is off the contract; an agent row off the contract is left out.
+ */
+export function decodeTaskDetail(body: unknown): TaskDetail | null {
+  if (!isObject(body) || !("data" in body || "task" in body)) return null;
+  const raw = "data" in body ? body.data : body.task;
+  const value = normaliseOmegaDetail(raw);
+  const summary = decodeTaskRow(value);
+  if (!summary || !isObject(value)) return null;
+  const subtasks: Subtask[] = [];
+  if (value.subtasks != null) {
+    if (!Array.isArray(value.subtasks)) return null;
+    for (const item of value.subtasks) {
+      const decoded = decodeSubtask(item);
+      if (!decoded) return null;
+      subtasks.push(decoded);
+    }
+  }
+  subtasks.sort((a, b) => a.position - b.position);
+  const agents = Array.isArray(value.agents)
+    ? (value.agents.filter((agent) => isObject(agent) && isInteger(agent.id)) as unknown as TaskAgent[])
+    : [];
+  return {
+    ...(summary as TaskSummary),
+    brief: textOrEmpty(value.brief),
+    execution: isObject(value.execution) ? (value.execution as TaskDetail["execution"]) : null,
+    metrics: isObject(value.metrics) ? (value.metrics as TaskMetrics) : null,
+    subtasks,
+    agents,
+  };
 }
 
 /**
@@ -267,12 +376,4 @@ export function decodeOmegaInsights(json: unknown, period: InsightsPeriod): Task
     by_model: [],
     projects,
   };
-}
-
-/** A `{ data: task }` detail body, normalised for Omega. */
-export function omegaDetailCandidate(body: unknown): TaskDetail | null {
-  if (!isObject(body)) return null;
-  const raw = "data" in body ? body.data : "task" in body ? body.task : body;
-  const value = normaliseOmegaDetail(raw);
-  return isObject(value) ? (value as unknown as TaskDetail) : null;
 }

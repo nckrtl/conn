@@ -22,6 +22,11 @@ export interface TasksToolState {
 export interface TasksToolDeps {
   /** The panel's current state, read when a tool runs. */
   state: () => TasksToolState;
+  /**
+   * Settles once the first board read has finished (or given up). A `list_tasks` during cold
+   * boot waits for it rather than answering with an empty board.
+   */
+  whenListReady?: () => Promise<void>;
   openTask: (taskId: number) => void;
   showBoard: () => void;
   setQuery: (query: string) => void;
@@ -45,6 +50,7 @@ export function buildTasksTools(deps: TasksToolDeps): WebMcpTool[] {
         },
       },
       execute: async (input) => {
+        await deps.whenListReady?.();
         const state = deps.state();
         const query = typeof input.query === "string" ? input.query : state.query;
         const filtered = filterTasks(state.tasks, query);

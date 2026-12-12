@@ -12,8 +12,9 @@ import {
   tasksErrorNotice,
 } from "@/lib/board";
 import { normalizeTaskDetail } from "@/lib/detail";
-import { decodeTaskInsights } from "@/lib/insights";
-import { decodeTasksPage, hydrateTaskWorkspaces } from "@/lib/omega";
+import { decodeTaskInsights, insightsShownFor } from "@/lib/insights";
+import { type GatewayAnswer, failedReadEffect, readTaskList, unreachableError } from "@/lib/loading";
+import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
@@ -37,21 +38,28 @@ const INSIGHTS_POLL_MS = 300_000;
 const LIST_POLL_MS = 30_000;
 /** Card times and working durations tick every minute. */
 const CLOCK_TICK_MS = 60_000;
-const MAX_LIST_PAGES = 8;
+/** How long a cold-boot `list_tasks` waits for the first board read. */
+const LIST_READY_TIMEOUT_MS = 15_000;
+
+/** A Gateway read below `/api/v1`. */
+function gatewayAnswer(bridge: ConnPanelBridgeConfig, path: string): Promise<GatewayAnswer> {
+  return orbitGatewayGet(bridge, `${ORBIT_BASE}${path}`);
+}
 
 /** A Gateway read below `/api/v1` as JSON; throws when it fails, for best-effort callers. */
 async function gatewayJson(bridge: ConnPanelBridgeConfig, path: string): Promise<unknown> {
-  const res = await orbitGatewayGet(bridge, `${ORBIT_BASE}${path}`);
+  const res = await gatewayAnswer(bridge, path);
   if (res.error) throw new Error(res.error);
   return res.body;
 }
 
-function errorFrom(err: unknown): TasksError {
-  return {
-    message: `The Orbit Gateway did not answer: ${err instanceof Error ? err.message : String(err)}`,
-    status: 0,
-    code: null,
-  };
+/** A promise that settles once, with its resolver. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
 }
 
 export function App() {
@@ -76,6 +84,8 @@ export function App() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const listReqIdRef = useRef(0);
+  /** Settles when the first board read finishes, for a WebMCP `list_tasks` during cold boot. */
+  const listReady = useRef(deferred());
   const insightsReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
 
@@ -101,47 +111,26 @@ export function App() {
     const reqId = ++listReqIdRef.current;
     const hadTasks = stateRef.current.tasks.length > 0;
     if (!quiet && !hadTasks) setListLoaded(false);
-    try {
-      const all: TaskSummary[] = [];
-      let cursor: string | null = null;
-      for (let page = 0; page < MAX_LIST_PAGES; page++) {
-        const qs = new URLSearchParams({ limit: "100" });
-        if (cursor) qs.set("cursor", cursor);
-        const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/tasks?${qs.toString()}`);
-        if (reqId !== listReqIdRef.current) return;
-        if (res.error) {
-          // A failed refresh keeps the board it already shows.
-          if (!quiet || stateRef.current.tasks.length === 0) {
-            setListError({ message: res.error, status: res.status, code: res.code });
-          }
-          setListLoaded(true);
-          return;
-        }
-        const page = decodeTasksPage(res.body);
-        if (!page) {
-          if (!quiet || stateRef.current.tasks.length === 0) {
-            setListError({ message: "The Orbit Gateway sent an unexpected /tasks response.", status: res.status, code: null });
-          }
-          setListLoaded(true);
-          return;
-        }
-        all.push(...page.rows);
-        cursor = page.nextCursor;
-        if (!cursor) break;
-      }
-      if (reqId !== listReqIdRef.current) return;
-      // Omega links Instances by ID; read their workspaces best-effort.
-      const hydrated = await hydrateTaskWorkspaces(all, (path) => gatewayJson(activeBridge, path));
-      if (reqId !== listReqIdRef.current) return;
-      setTasks(hydrated);
-      setListError(null);
+    const settle = () => {
       setListLoaded(true);
-      setNowMs(Date.now());
-    } catch (err) {
-      if (reqId !== listReqIdRef.current) return;
-      if (!quiet || stateRef.current.tasks.length === 0) setListError(errorFrom(err));
-      setListLoaded(true);
+      listReady.current.resolve();
+    };
+    const result = await readTaskList((path) => gatewayAnswer(activeBridge, path));
+    if (reqId !== listReqIdRef.current) return;
+    if (!result.ok) {
+      const effect = failedReadEffect(result.error, { quiet, hasData: stateRef.current.tasks.length > 0 });
+      if (effect.clearData) setTasks([]);
+      if (effect.showError) setListError(result.error);
+      settle();
+      return;
     }
+    // Omega links Instances by ID; read their workspaces best-effort.
+    const hydrated = await hydrateTaskWorkspaces(result.tasks, (path) => gatewayJson(activeBridge, path));
+    if (reqId !== listReqIdRef.current) return;
+    setTasks(hydrated);
+    setListError(null);
+    setNowMs(Date.now());
+    settle();
   }, []);
 
   const fetchInsights = useCallback(
@@ -162,9 +151,12 @@ export function App() {
       const activeBridge = stateRef.current.bridge;
       if (!activeBridge) return;
       const reqId = ++insightsReqIdRef.current;
+      // Another period's numbers never show under this one: dashes until it reads.
+      if (stateRef.current.insights && stateRef.current.insights.period !== period) setInsights(null);
       const decoded = await fetchInsights(activeBridge, period);
       if (reqId !== insightsReqIdRef.current) return;
-      if (decoded) setInsights(decoded);
+      // As in the native panel, a failed read shows dashes rather than older numbers.
+      setInsights(decoded);
     },
     [fetchInsights],
   );
@@ -175,34 +167,32 @@ export function App() {
     const reqId = ++detailReqIdRef.current;
     if (!quiet) setDetailError(null);
     const stale = () => reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId;
+    const fail = (error: TasksError) => {
+      const effect = failedReadEffect(error, { quiet, hasData: stateRef.current.detail?.id === taskId });
+      if (effect.clearData) setDetail(null);
+      if (effect.showError) setDetailError(error);
+    };
+    let res: GatewayAnswer;
     try {
-      const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/tasks/${taskId}`);
-      if (stale()) return;
-      const hasTask = stateRef.current.detail?.id === taskId;
-      if (res.error || !res.body) {
-        // A refresh that fails to reach the Gateway keeps the task already shown.
-        if (!quiet || !hasTask) {
-          setDetailError({ message: res.error ?? "Could not load the task.", status: res.status, code: res.code });
-        }
-        return;
-      }
-      const decoded = normalizeTaskDetail(res.body);
-      if (decoded) {
-        const [hydrated] = await hydrateTaskWorkspaces([decoded], (path) => gatewayJson(activeBridge, path));
-        if (stale()) return;
-        setDetail(hydrated ?? decoded);
-        setDetailError(null);
-      } else if (!quiet || !hasTask) {
-        setDetailError({
-          message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`,
-          status: res.status,
-          code: null,
-        });
-      }
+      res = await gatewayAnswer(activeBridge, `/tasks/${taskId}`);
     } catch (err) {
-      if (stale()) return;
-      if (!quiet || stateRef.current.detail?.id !== taskId) setDetailError(errorFrom(err));
+      if (!stale()) fail(unreachableError(err));
+      return;
     }
+    if (stale()) return;
+    if (res.error || !res.body) {
+      fail({ message: res.error ?? "Could not load the task.", status: res.status, code: res.code });
+      return;
+    }
+    const decoded = normalizeTaskDetail(res.body);
+    if (!decoded) {
+      fail({ message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null });
+      return;
+    }
+    const [hydrated] = await hydrateTaskWorkspaces([decoded], (path) => gatewayJson(activeBridge, path));
+    if (stale()) return;
+    setDetail(hydrated ?? decoded);
+    setDetailError(null);
   }, []);
 
   const openTask = useCallback((taskId: number) => {
@@ -274,6 +264,11 @@ export function App() {
     (): WebMcpTool[] =>
       buildTasksTools({
         state: () => stateRef.current,
+        whenListReady: () =>
+          Promise.race([
+            listReady.current.promise,
+            new Promise<void>((done) => setTimeout(done, LIST_READY_TIMEOUT_MS)),
+          ]),
         openTask,
         showBoard,
         setQuery,
@@ -405,7 +400,7 @@ export function App() {
         ) : null}
         <Board
           tasks={tasks}
-          insights={insights}
+          insights={insightsShownFor(insights, settings.insightPeriod)}
           query={query}
           settings={settings}
           settingsOpen={settingsOpen}

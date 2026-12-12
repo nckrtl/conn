@@ -378,6 +378,11 @@ export function sparklineHeight(cardHeight: number): number {
   return SPARKLINE_BASE_HEIGHT_PX + (cardHeight - cardHeight / STAT_HEIGHT_SCALE);
 }
 
+/** The insights to show for the selected period: another period's numbers show as dashes. */
+export function insightsShownFor(insights: TaskInsights | null, period: InsightsPeriod): TaskInsights | null {
+  return insights && insights.period === period ? insights : null;
+}
+
 /** Period label in the Board settings menu. */
 export function periodMenuLabel(period: InsightsPeriod): string {
   return period === "24h" ? "Last 24 hours" : period === "7d" ? "Last 7 days" : "Last 30 days";
@@ -398,6 +403,10 @@ export function periodScope(period: InsightsPeriod, searching: boolean): string 
 export function insightHint(id: InsightId, insights: TaskInsights | null): string {
   switch (id) {
     case "completed":
+      // Omega counts completed tasks, merged or not; the legacy answer counts merges.
+      if (num(insights?.current.completed) !== null) {
+        return "Tasks that completed in the period, whether or not their PR merged.";
+      }
       return insights?.period === "24h"
         ? "Tasks that merged in the period. The line counts the merges in the hours up to each point."
         : "Tasks that merged in the period. The line counts the merges in the days up to each point.";
@@ -426,14 +435,22 @@ export function insightHint(id: InsightId, insights: TaskInsights | null): strin
  * `GET /api/v1/task-insights`: Omega's per-Project rows first, else the legacy summary envelope.
  */
 export function decodeTaskInsights(raw: unknown, period: InsightsPeriod): TaskInsights | null {
-  return decodeOmegaInsights(raw, period) ?? decodeLegacyTaskInsights(raw, period);
+  // A `data` array is Omega's shape: when it does not decode, the answer is unreadable, not an
+  // empty legacy summary.
+  if (raw && typeof raw === "object" && Array.isArray((raw as { data?: unknown }).data)) {
+    return decodeOmegaInsights(raw, period);
+  }
+  return decodeLegacyTaskInsights(raw, period);
 }
 
 /** The legacy summary envelope, decoded leniently: every number decodes on its own. */
 export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): TaskInsights | null {
   const root = raw && typeof raw === "object" && "data" in raw ? (raw as { data: unknown }).data : raw;
-  if (!root || typeof root !== "object") return null;
+  if (!root || typeof root !== "object" || Array.isArray(root)) return null;
   const obj = root as Record<string, unknown>;
+  // Like the native `decode_task_insights`, a summary needs both periods as objects.
+  const isSummary = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value);
+  if (!isSummary(obj.current) || !isSummary(obj.previous)) return null;
   const summary = (value: unknown): InsightsSummary =>
     value && typeof value === "object" ? (value as InsightsSummary) : {};
   const bucket = (key: "date" | "hour") => (entry: unknown): InsightsBucket | null => {

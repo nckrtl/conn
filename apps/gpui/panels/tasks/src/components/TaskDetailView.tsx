@@ -75,6 +75,11 @@ function parseHttpUrl(href: string | undefined): string | null {
   }
 }
 
+/** A brief as text: the decoder already defaults it, and the view never trusts that blindly. */
+function briefText(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 function toneColor(tone: StatusTone): string {
   switch (tone) {
     case "success":
@@ -405,7 +410,7 @@ function Brief({ task, subtask, onOpenLink }: { task: TaskDetail; subtask: Subta
   const attentionText =
     attention && attention.kind !== "observation" ? attention.question || attention.reason || null : null;
   const warn = attention?.kind === "question" || attention?.kind === "direction";
-  const brief = subtask ? subtask.brief : task.brief;
+  const brief = briefText(subtask ? subtask.brief : task.brief);
   return (
     <div className="flex w-full flex-col gap-5">
       {subtask ? <SubtaskSummary task={task} subtask={subtask} /> : null}
@@ -418,7 +423,7 @@ function Brief({ task, subtask, onOpenLink }: { task: TaskDetail; subtask: Subta
           {attentionText}
         </p>
       ) : null}
-      {brief?.trim() ? (
+      {brief.trim() ? (
         <div className={subtask ? "mt-2.5" : undefined}>
           <MarkdownBrief source={brief} onOpenLink={onOpenLink} />
         </div>
@@ -559,7 +564,9 @@ function SubtasksList(props: TaskDetailViewProps & { task: TaskDetail }) {
             </div>
             {expanded ? (
               <div role="group" aria-label="Subtask preview" className="flex flex-col gap-2 pt-[3px] pb-2.5 pl-[26px]">
-                {subtask.brief.trim() ? <MarkdownBrief source={subtask.brief} onOpenLink={props.onOpenPullRequest} /> : null}
+                {briefText(subtask.brief).trim() ? (
+                  <MarkdownBrief source={briefText(subtask.brief)} onOpenLink={props.onOpenPullRequest} />
+                ) : null}
                 <Deliverables subtask={subtask} />
                 <button
                   type="button"

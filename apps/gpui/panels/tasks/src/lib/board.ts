@@ -315,6 +315,30 @@ export function tasksErrorNotice(error: Pick<TasksError, "status" | "code">): Er
   return { title: "Tasks are unavailable", icon: "unplug" };
 }
 
+/** Gateway error codes that say the answer will not change by asking again. */
+const PERMANENT_ERROR_CODES: ReadonlySet<string> = new Set([
+  "peer.identity_unknown",
+  "node_access.required",
+  "extension.disabled",
+  "http.404",
+  "not_found",
+  "forbidden",
+  "unauthorized",
+]);
+
+/**
+ * Whether a failed read is permanent: access was revoked, Tasks were turned off, or the task is
+ * gone (401, 403, 404, 410, or 409 `extension.disabled`, and the native client's error codes).
+ * A permanent error replaces what the panel shows, so revoked or deleted tasks never stay
+ * visible. Network failures, timeouts, 429, 5xx and unreadable answers are transient: a quiet
+ * refresh keeps the board it shows, as the native `TaskObserver` keeps a shown task.
+ */
+export function isPermanentTasksError(error: Pick<TasksError, "status" | "code">): boolean {
+  if (error.code && PERMANENT_ERROR_CODES.has(error.code)) return true;
+  if (error.status === 409) return error.code === "extension.disabled";
+  return error.status === 401 || error.status === 403 || error.status === 404 || error.status === 410;
+}
+
 export function parsePullRequestUrlParts(
   url: string,
 ): { host: string; repository: string; number: number; url: string } | null {

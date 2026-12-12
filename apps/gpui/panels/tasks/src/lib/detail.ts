@@ -3,7 +3,7 @@
 
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TaskStatus } from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
-import { omegaDetailCandidate } from "./omega";
+import { decodeTaskDetail } from "./omega";
 
 export type StatusTone = "success" | "info" | "warning" | "destructive" | "muted";
 export type ImplementerMode = "per_subtask" | "shared" | "task";
@@ -348,20 +348,7 @@ export function taskEnvironment(task: TaskDetail): TaskEnvironment {
   return workspace.conn_environment_id ? "ready" : "unreachable";
 }
 
-/** Normalizes a raw Orbit task detail body (`{ data: task }`) with subtasks in position order. */
+/** A raw Orbit task detail body (`{ data: task }`), decoded like the native client. */
 export function normalizeTaskDetail(body: unknown): TaskDetail | null {
-  const candidate = omegaDetailCandidate(body);
-  if (!candidate || typeof candidate.id !== "number" || typeof candidate.title !== "string") return null;
-  const subtasks = Array.isArray(candidate.subtasks)
-    ? candidate.subtasks
-        .filter((sub) => sub && typeof sub === "object" && typeof sub.id === "number")
-        .map((sub) => ({ ...sub, deliverables: Array.isArray(sub.deliverables) ? sub.deliverables : [] }))
-        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-    : [];
-  return {
-    ...candidate,
-    brief: typeof candidate.brief === "string" ? candidate.brief : "",
-    subtasks,
-    agents: Array.isArray(candidate.agents) ? candidate.agents.filter((a) => a && typeof a.id === "number") : [],
-  };
+  return decodeTaskDetail(body);
 }

@@ -66,6 +66,21 @@ createInterface({ input: process.stdin }).on("line", (line) => {
           write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"assistant",parent_tool_use_id:null,message:{model:"<synthetic>",content:[{type:"text",text:"Goal set: wait for child"}]}}});
         write({ch:"sdk",t:"request",...sessions.get(cmd.sessionId),kind:"stopHook",id:"stop-hook",args:{}});
       }
+      if (cmd.message.message.content === "session-cron-set" || cmd.message.message.content === "session-cron-clear") {
+        const crons = cmd.message.message.content === "session-cron-set"
+          ? [{id:"35f28405",schedule:"13 0 * * *",recurring:false,prompt:"Start the overnight task."}]
+          : [];
+        write({ch:"sdk",t:"request",...sessions.get(cmd.sessionId),kind:"stopHook",id:"stop-hook",args:{session_crons:crons}});
+      }
+      if (cmd.message.message.content === "adopt-session-id") {
+        const session = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...session,m:{type:"system",subtype:"init",session_id:"adopted-session-2",uuid:"00000000-0000-4000-8000-000000000701"}});
+        write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"success",is_error:false,result:"adopted",duration_ms:1,duration_api_ms:1,num_turns:1,total_cost_usd:0,usage:{},modelUsage:{},session_id:"adopted-session-2"}});
+      }
+      if (cmd.message.message.content === "after-adopt") {
+        const session = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"success",is_error:false,result:"reused",duration_ms:1,duration_api_ms:1,num_turns:1,total_cost_usd:0,usage:{},modelUsage:{},session_id:"adopted-session-2"}});
+      }
       if (cmd.message.message.content === "request-silence" || cmd.message.message.content === "retry-silence") {
         const m=cmd.message.message.content === "request-silence" ? {subtype:"status",status:"requesting"} : {subtype:"api_retry",attempt:1,error:"overloaded",error_status:503};
         write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"system",...m}});
@@ -2781,4 +2796,83 @@ async fn startup_failures_drop_the_prompt() {
     assert_eq!(dropped(&seen), Some(true), "refused input");
     refusing.close().await;
     helper.stop_if_idle().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn session_crons_in_stop_hook_keep_idle_session_alive() {
+    let dir = Scratch::new("session-crons");
+    let (helper, _log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(1, &thread, "session-cron-set", "full-access", &cwd))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+    assert!(
+        session.has_pending_background_work(),
+        "a pending session cron must keep the idle Claude session alive"
+    );
+
+    session
+        .start_turn(turn(2, &thread, "session-cron-clear", "full-access", &cwd))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+    assert!(
+        !session.has_pending_background_work(),
+        "clearing session_crons in a later Stop hook must release the idle keepalive"
+    );
+
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn adopted_session_id_keeps_live_cli_reusable_for_stale_thread_snapshot() {
+    let dir = Scratch::new("adopted-session-id");
+    let (helper, log) = fake_host(&dir.0, true);
+    let (session, mut events) = session(&helper);
+    let cwd = dir.cwd();
+    let stale_thread = new_thread(&session, "full-access", &cwd).await;
+    session
+        .start_turn(turn(
+            1,
+            &stale_thread,
+            "adopt-session-id",
+            "full-access",
+            &cwd,
+        ))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+
+    // A second turn carrying the pre-init stale thread snapshot must reuse the live CLI.
+    session
+        .start_turn(turn(2, &stale_thread, "after-adopt", "full-access", &cwd))
+        .await
+        .unwrap();
+    until(&mut events, is_terminal).await;
+
+    let transcript = std::fs::read_to_string(&log).unwrap();
+    let open_count = transcript
+        .lines()
+        .filter(|line| line.starts_with("open "))
+        .count();
+    assert_eq!(
+        open_count, 1,
+        "stale native id after session_id adoption should reuse the live CLI:\n{transcript}"
+    );
+
+    session.close().await;
+    helper.stop_if_idle().await;
+}
+
+#[test]
+fn active_steering_during_compaction_is_advertised() {
+    assert_eq!(
+        crate::capabilities()["turns"]["activeSteeringDuringCompaction"],
+        serde_json::json!(true)
+    );
 }

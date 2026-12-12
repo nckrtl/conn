@@ -447,7 +447,20 @@ export function createDriver(host) {
       // delegated task will wake the thread. The Conn Server tracks no Claude goals, so it gives
       // T3's answer for a thread without an active goal.
       if (command.stopHook === true) {
-        options.hooks = { Stop: [{ hooks: [(_input, _tool, options) => session.request("stopHook", undefined, {}, options?.signal)] }] };
+        options.hooks = {
+          Stop: [
+            {
+              hooks: [
+                (input, _tool, options) => {
+                  const args = Array.isArray(input?.session_crons)
+                    ? { session_crons: input.session_crons }
+                    : {};
+                  return session.request("stopHook", undefined, args, options?.signal);
+                },
+              ],
+            },
+          ],
+        };
       }
       if (command.wrap !== false) options.spawnClaudeCodeProcess = makeSpawner(state, describeError);
 

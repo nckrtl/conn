@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// `claudeTranscriptState(...) === "conversation"`: a transcript of `native` in any project
@@ -36,9 +36,8 @@ pub(super) fn has_conversation(projects: &Path, native: &str) -> bool {
     })
 }
 
-pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) -> Option<bool> {
-    if emitted.is_empty()
-        || native.is_empty()
+pub(super) fn locate(root: &Path, native: &str) -> Option<PathBuf> {
+    if native.is_empty()
         || !native
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -46,7 +45,7 @@ pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) ->
         return None;
     }
     let name = format!("{native}.jsonl");
-    let path = std::fs::read_dir(root)
+    std::fs::read_dir(root)
         .ok()?
         .flatten()
         .filter_map(|entry| {
@@ -54,8 +53,15 @@ pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) ->
             let meta = path.metadata().ok()?;
             meta.is_file().then_some((meta.modified().ok()?, path))
         })
-        .max_by_key(|(mtime, _)| *mtime)?
-        .1;
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, path)| path)
+}
+
+pub(super) fn extended(root: &Path, native: &str, emitted: &VecDeque<String>) -> Option<bool> {
+    if emitted.is_empty() {
+        return None;
+    }
+    let path = locate(root, native)?;
     let mut file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     for cap in [2 * 1024 * 1024, 32 * 1024 * 1024] {

@@ -1,7 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { extractTasksPage } from "../src/lib/board";
 import { normalizeTaskDetail } from "../src/lib/detail";
-import { decodeTaskInsights, insightChangeText, insightResult, INSIGHTS } from "../src/lib/insights";
+import {
+  decodeTaskInsights,
+  insightByProvider,
+  insightChangeText,
+  insightHint,
+  insightResult,
+  insightTrend,
+  INSIGHTS,
+} from "../src/lib/insights";
 import {
   decodeOmegaInsights,
   decodeTasksPage,
@@ -253,4 +261,63 @@ describe("Orbit Omega insights", () => {
     const insights = decodeOmegaInsights({ data: [] }, "24h")!;
     expect(insights.current).toEqual({ tasks: 0, completed: 0, merged: 0, review_rounds: 0 });
   });
+});
+
+// Orbit PR #113: Omega counts completed tasks that have not merged yet.
+describe("completed tasks that have not merged yet", () => {
+  const project = {
+    project_id: 7,
+    throughput: { completed: 2, failed: 0, merged: 0 },
+    cycle_time_seconds: { samples: 2, p50: 60, p90: 90, p95: 95 },
+    review_rounds: 1,
+    failure_causes: {},
+  };
+  const bucket = (key: "date" | "hour", at: string, completed: number) => ({
+    [key]: at,
+    tasks: completed,
+    completed,
+    merged: 0,
+  });
+  const wire = (period: "7d" | "24h", daily: unknown[], hourly: unknown[]) => ({
+    data: {
+      period,
+      current: { tasks: 2, completed: 2, merged: 0 },
+      previous: { tasks: 0, completed: 0, merged: 0 },
+      weekly: [],
+      daily,
+      hourly,
+      breakdowns: {
+        model: [
+          { key: "claude-opus-5-5", label: "Opus", tasks: 1, completed: 1, merged: 0 },
+          { key: "gpt-5.5-codex", label: "Codex", tasks: 1, completed: 1, merged: 0 },
+        ],
+      },
+      projects: [project],
+    },
+  });
+  const cases = [
+    wire("7d", [bucket("date", "2026-11-18", 0), bucket("date", "2026-11-19", 2)], []),
+    wire("24h", [], [bucket("hour", "2026-11-19T10:00:00+00:00", 1), bucket("hour", "2026-11-19T11:00:00+00:00", 1)]),
+  ];
+
+  for (const raw of cases) {
+    test(`the headline, sparkline and provider split agree (${raw.data.period})`, () => {
+      const insights = decodeTaskInsights(raw, raw.data.period)!;
+      expect(insights.projects?.[0]?.throughput.completed).toBe(2);
+      expect(insightResult(insights, "completed").value).toBe(2);
+      expect(insightTrend(insights, "completed")!.at(-1)!.value).toBe(2);
+      expect(insightByProvider(insights, "completed")).toEqual([
+        { provider: "Codex", value: 1 },
+        { provider: "Claude", value: 1 },
+      ]);
+      // Merge-based numbers still read merges.
+      expect(insightByProvider(insights, "tokens")).toEqual([
+        { provider: "Codex", value: null },
+        { provider: "Claude", value: null },
+      ]);
+      expect(insightHint("completed", insights)).toBe(
+        "Tasks that completed in the period, whether or not their PR merged.",
+      );
+    });
+  }
 });

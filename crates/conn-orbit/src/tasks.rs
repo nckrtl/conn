@@ -666,6 +666,13 @@ pub struct InsightsBreakdownRow {
     pub tasks: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub merged: Option<f64>,
+    /// Orbit Omega: completed tasks, merged or not. Absent on older Orbits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_number"
+    )]
+    pub completed: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub tokens_per_merged_pr: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
@@ -936,6 +943,7 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
         None => Vec::new(),
         Some(breakdowns) => each_row(optional_rows(breakdowns.as_object()?.get("model"))?),
     };
+    let projects = each_row(optional_rows(data.get("projects"))?);
     Some(TaskInsights {
         period,
         current,
@@ -944,7 +952,7 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
         daily,
         hourly,
         by_model,
-        projects: Vec::new(),
+        projects,
     })
 }
 

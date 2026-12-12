@@ -10,6 +10,7 @@ import type {
   InsightsPeriod,
   InsightsSummary,
   InsightsWeek,
+  ProjectTaskInsights,
   TaskInsights,
 } from "@/types";
 import { formatDuration, formatIsoMs, formatTokens, jsRound, parseDateMs } from "./format";
@@ -185,7 +186,10 @@ function everyBucket(buckets: readonly InsightsBucket[], period: InsightsPeriod)
   return filled;
 }
 
-/** Merges summed over a trailing window of buckets, one point every `step`, ending at the newest. */
+/**
+ * Completed tasks summed over a trailing window of buckets, one point every `step`, ending at the
+ * newest. A bucket without Orbit's `completed` counts its merges, as older Orbits report.
+ */
 function trailing(buckets: readonly InsightsBucket[], step: number, window: number): TrendPoint[] {
   const points: TrendPoint[] = [];
   let end = buckets.length;
@@ -194,7 +198,7 @@ function trailing(buckets: readonly InsightsBucket[], step: number, window: numb
     const span = buckets.slice(Math.max(0, last + 1 - window), last + 1);
     points.push({
       date: buckets[last]!.date,
-      value: span.reduce((sum, bucket) => sum + (bucket.merged ?? 0), 0),
+      value: span.reduce((sum, bucket) => sum + (num(bucket.values.completed) ?? bucket.merged ?? 0), 0),
     });
     end = Math.max(0, end - step);
   }
@@ -202,7 +206,7 @@ function trailing(buckets: readonly InsightsBucket[], step: number, window: numb
 }
 
 /**
- * The insight over time, one continuous line over the whole period: merges summed over a trailing
+ * The insight over time, one continuous line over the whole period: completed tasks summed over a trailing
  * window (7 days in 30d, 3 days or hours else); every other number per day, or per hour in 24h.
  * A bucket without a value charts as 0. Tokens per task falls back to weeks when no bucket has it.
  */
@@ -255,7 +259,7 @@ export function insightByProvider(insights: TaskInsights | null, id: InsightId):
     const rows = insights.by_model.filter((row) => providerOfModel(row.key) === provider);
     if (rows.length === 0) continue;
     if (field === "merged") {
-      out.push({ provider, value: rows.reduce((sum, row) => sum + (num(row.merged) ?? 0), 0) });
+      out.push({ provider, value: rows.reduce((sum, row) => sum + (num(row.completed) ?? num(row.merged) ?? 0), 0) });
       continue;
     }
     let weight = 0;
@@ -404,7 +408,7 @@ export function insightHint(id: InsightId, insights: TaskInsights | null): strin
   switch (id) {
     case "completed":
       // Omega counts completed tasks, merged or not; the legacy answer counts merges.
-      if (num(insights?.current.completed) !== null) {
+      if ((insights?.projects?.length ?? 0) > 0 || num(insights?.current.completed) !== null) {
         return "Tasks that completed in the period, whether or not their PR merged.";
       }
       return insights?.period === "24h"
@@ -468,6 +472,18 @@ export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): 
     unknown
   >;
   const decodedPeriod = isInsightsPeriod(obj.period) ? obj.period : period;
+  // Omega's per-Project insights, kept only when the answer carries them.
+  const projects = Array.isArray(obj.projects)
+    ? rows(obj.projects, (entry) =>
+        entry &&
+        typeof entry === "object" &&
+        typeof (entry as ProjectTaskInsights).project_id === "number" &&
+        (entry as ProjectTaskInsights).throughput &&
+        typeof (entry as ProjectTaskInsights).throughput === "object"
+          ? (entry as ProjectTaskInsights)
+          : null,
+      )
+    : undefined;
   return {
     period: decodedPeriod,
     current: summary(obj.current),
@@ -484,5 +500,6 @@ export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): 
         ? (entry as InsightsBreakdownRow)
         : null,
     ),
+    ...(projects ? { projects } : {}),
   };
 }

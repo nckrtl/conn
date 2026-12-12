@@ -1,10 +1,9 @@
 //! Annotations are claimed, not queued: a pin made in a thread's Browser, Device or Files panel
 //! (a drawn Mermaid chart) is saved in that thread's project without a thread, and the
 //! annotation popover claims, releases and completes it (`annotations.claim`, `.release`,
-//! `.complete`). An older server's annotation runs still show as rows of the queue pile with the
-//! message rows, and a row's actions reach the annotation (`annotations.remove`,
-//! `annotations.update`). Nothing queues a draft's pins. There is no annotation strip and no
-//! Watch.
+//! `.complete`). An older server's annotation runs show as plain queued messages, and their
+//! actions act on the run (`queued-run.*`). Nothing queues a draft's pins. There is no annotation
+//! strip and no Watch.
 
 use std::time::Duration;
 
@@ -78,7 +77,7 @@ pub(super) fn record(id: &str, status: AnnotationStatus, question: bool) -> Anno
 #[derive(Clone, Copy)]
 pub(crate) enum Queued<'a> {
     Message(&'a str),
-    /// An annotation run: its annotation's id, number and comment.
+    /// A legacy annotation run from an older server: its annotation's id, number and comment.
     Annotation(&'a str, i64, &'a str),
 }
 
@@ -131,7 +130,7 @@ pub(crate) fn queued_entry_id(index: usize) -> String {
 }
 
 /// `thread_id` as Conn Server sends it: running a turn (or idle) with `queue` waiting behind it,
-/// annotation runs and message runs in one order.
+/// legacy annotation runs and message runs in one order.
 pub(crate) fn queued_thread(thread_id: &str, running: bool, queue: &[Queued<'_>]) -> ThreadState {
     let mut runs = vec![run_json(
         thread_id,
@@ -203,7 +202,7 @@ fn thread_shell_json(thread_id: &str, running: bool) -> Value {
     })
 }
 
-/// The mixed queue most tests use: annotation #4, a message, annotation #7, a message.
+/// A queue from an older server: annotation run #4, a message, annotation run #7, a message.
 const MIXED: [Queued<'static>; 4] = [
     Queued::Annotation("ann-4", 4, "Rename the button"),
     Queued::Message("First message"),
@@ -595,9 +594,9 @@ impl Mounted {
         settle_timeline(cx, self.window);
     }
 
-    fn rows(&self, cx: &mut TestAppContext) -> Vec<(String, bool)> {
+    fn rows(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.chat
-            .read_with(cx, |chat, _| chat.queue_tray_annotation_runs_for_test())
+            .read_with(cx, |chat, _| chat.queue_tray_run_ids_for_test())
     }
 
     fn error(&self, cx: &mut TestAppContext) -> Option<String> {
@@ -635,9 +634,8 @@ impl Mounted {
                 .iter()
                 .filter_map(|element| {
                     let label = element.label()?;
-                    ((label.starts_with("Queued message ") || label.starts_with("Annotation "))
-                        && label.contains(" of "))
-                    .then(|| (f32::from(element.bounds().top()), label.to_string()))
+                    (label.starts_with("Queued message ") && label.contains(" of "))
+                        .then(|| (f32::from(element.bounds().top()), label.to_string()))
                 })
                 .collect();
             rows.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1189,32 +1187,28 @@ fn a_refused_claim_change_shows_why(cx: &mut TestAppContext) {
 // Rows in the pile.
 // ---------------------------------------------------------------------------------------------
 
-/// Annotation rows and message rows share one order: the server's.
+/// An older server's annotation runs show as plain queued messages, in the server's order, with
+/// their message (the server's prompt) as the text and the same actions as every row.
 #[gpui_kit::test]
-fn annotations_and_messages_share_the_piles_order(cx: &mut TestAppContext) {
+fn legacy_annotation_runs_show_as_queued_messages(cx: &mut TestAppContext) {
     let mounted = mount(cx);
     mounted.show(cx, THREAD, queued_thread(THREAD, true, &MIXED));
     assert_eq!(
         mounted.rows(cx),
-        vec![
-            (queued_run_id(0), true),
-            (queued_run_id(1), false),
-            (queued_run_id(2), true),
-            (queued_run_id(3), false),
-        ]
+        (0..4).map(queued_run_id).collect::<Vec<_>>()
     );
-    // Top to bottom: the last in line sits at the top. An annotation row's text is its comment,
-    // never the server's prompt.
+    // Top to bottom: the last in line sits at the top.
     assert_eq!(
         mounted.row_labels(cx),
         vec![
             "Queued message 4 of 4: Last message".to_owned(),
-            "Annotation 3 of 4: Tighten the padding".to_owned(),
+            "Queued message 3 of 4: 1 annotation is waiting (#7). Act as the orchestrator…"
+                .to_owned(),
             "Queued message 2 of 4: First message".to_owned(),
-            "Annotation 1 of 4: Rename the button".to_owned(),
+            "Queued message 1 of 4: 1 annotation is waiting (#4). Act as the orchestrator…"
+                .to_owned(),
         ]
     );
-    // The same actions on every row.
     cx.update_window(mounted.window, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find_all_by_label("Steer").len(), 4);
@@ -1229,89 +1223,10 @@ fn annotations_and_messages_share_the_piles_order(cx: &mut TestAppContext) {
     .expect("mounted window");
 }
 
-/// Drag and `Move up` / `Move down` move annotation rows past message rows, and the other way,
-/// with `queued-run.reorder` on the server.
+/// The bin on a legacy annotation row cancels its run (`queued-run.cancel`) like any queued
+/// message; it sends no annotation call.
 #[gpui_kit::test]
-fn drag_and_moves_reorder_across_annotations_and_messages(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(
-        cx,
-        DispatchReply::Accept,
-        CreateMode::Accept(Duration::ZERO),
-    );
-    mounted.show(cx, THREAD, queued_thread(THREAD, true, &MIXED));
-    let kinds = |cx: &mut TestAppContext| -> Vec<bool> {
-        mounted
-            .rows(cx)
-            .into_iter()
-            .map(|(_, annotation)| annotation)
-            .collect()
-    };
-    assert_eq!(kinds(cx), [true, false, true, false]);
-    let order = |cx: &mut TestAppContext| -> Vec<String> {
-        mounted.rows(cx).into_iter().map(|(run, _)| run).collect()
-    };
-    let run = queued_run_id;
-    let row =
-        |index: usize, entry: usize| format!("chat-queue-row-{index}-{}", queued_entry_id(entry));
-    let mut log = Vec::new();
-    let reorder = |command: &Value| {
-        (
-            command["runId"].as_str().map(str::to_owned),
-            command["beforeRunId"].as_str().map(str::to_owned),
-        )
-    };
-
-    // Move up on annotation #4 (first in line): past the first message.
-    mounted.click(cx, format!("chat-queue-more-0-{}", queued_entry_id(0)));
-    mounted.click(cx, "chat-queue-menu-1".to_owned());
-    assert_eq!(order(cx), [run(1), run(0), run(2), run(3)]);
-    assert_eq!(
-        kinds(cx),
-        [false, true, true, false],
-        "the annotation moved past a message"
-    );
-    let Seen::Dispatch(command) = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Dispatch(_)))
-    else {
-        unreachable!()
-    };
-    assert_eq!(command["type"], "queued-run.reorder");
-    assert_eq!(reorder(&command), (Some(run(0)), Some(run(2))));
-
-    // Move down on the last message (the top row): before annotation #7.
-    mounted.click(cx, format!("chat-queue-more-3-{}", queued_entry_id(3)));
-    mounted.click(cx, "chat-queue-menu-2".to_owned());
-    assert_eq!(order(cx), [run(1), run(0), run(3), run(2)]);
-    let Seen::Dispatch(command) = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Dispatch(_)))
-    else {
-        unreachable!()
-    };
-    assert_eq!(reorder(&command), (Some(run(3)), Some(run(2))));
-
-    // Drag annotation #7 (now last, the top row) onto the middle of the first message (first in
-    // line): its upper half is the gap above it, after it in line.
-    mounted.open_pile(cx);
-    cx.update_window(mounted.window, |_, window, cx| {
-        window.render_frame(cx);
-        window.drag_to(
-            gpui_kit::SharedString::from(row(3, 2)),
-            gpui_kit::SharedString::from(row(0, 1)),
-            cx,
-        );
-    })
-    .expect("mounted window");
-    settle_timeline(cx, mounted.window);
-    assert_eq!(order(cx), [run(1), run(2), run(0), run(3)]);
-    let Seen::Dispatch(command) = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Dispatch(_)))
-    else {
-        unreachable!()
-    };
-    assert_eq!(reorder(&command), (Some(run(2)), Some(run(0))));
-}
-
-/// The bin on an annotation row removes the annotation (`annotations.remove`), which cancels its
-/// run on the server; it never cancels the run alone.
-#[gpui_kit::test]
-fn the_bin_on_an_annotation_row_removes_the_annotation(cx: &mut TestAppContext) {
+fn the_bin_on_a_legacy_annotation_row_cancels_its_run(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(
         cx,
         DispatchReply::Accept,
@@ -1320,109 +1235,15 @@ fn the_bin_on_an_annotation_row_removes_the_annotation(cx: &mut TestAppContext) 
     mounted.show(cx, THREAD, queued_thread(THREAD, true, &MIXED));
     mounted.click(cx, format!("chat-queue-remove-2-{}", queued_entry_id(2)));
     let mut log = Vec::new();
-    let removed = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Remove { .. }));
-    assert_eq!(
-        removed,
-        Seen::Remove {
-            project: PROJECT.to_owned(),
-            ids: vec!["ann-7".to_owned()],
-        }
-    );
-    log.extend(quiet(cx, &seen));
-    assert!(dispatches(&log).is_empty(), "no queued-run.cancel: {log:?}");
-
-    // A message row's bin still cancels its run.
-    mounted.click(cx, format!("chat-queue-remove-1-{}", queued_entry_id(1)));
     let Seen::Dispatch(command) = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Dispatch(_)))
     else {
         unreachable!()
     };
     assert_eq!(command["type"], "queued-run.cancel");
-    assert_eq!(command["runId"], queued_run_id(1));
-}
-
-/// `Edit` on an annotation row opens its comment in the composer; saving sends the new comment
-/// with `annotations.update`, not `queued-run.edit`.
-#[gpui_kit::test]
-fn edit_on_an_annotation_row_updates_its_comment(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(
-        cx,
-        DispatchReply::Accept,
-        CreateMode::Accept(Duration::ZERO),
-    );
-    mounted.show(cx, THREAD, queued_thread(THREAD, true, &MIXED));
-    mounted.click(cx, format!("chat-queue-more-0-{}", queued_entry_id(0)));
-    mounted.click(cx, "chat-queue-menu-0".to_owned());
-    assert_eq!(
-        mounted
-            .chat
-            .read_with(cx, |chat, _| chat.editing_queued_run_id_for_test()),
-        Some(queued_run_id(0))
-    );
-    let composer = mounted
-        .chat
-        .read_with(cx, |chat, _| chat.composer_for_test());
-    assert_eq!(
-        composer.read_with(cx, |composer, cx| composer.draft_text_for_test(cx)),
-        "Rename the button",
-        "the comment is in the composer, not the server's prompt"
-    );
-    cx.update_window(mounted.window, |_, window, cx| {
-        composer.update(cx, |composer, cx| {
-            composer.set_text_for_test("Rename the button to Save", window, cx);
-            composer.submit(window, cx);
-        });
-    })
-    .expect("mounted window");
-    settle_timeline(cx, mounted.window);
-    let mut log = Vec::new();
-    let updated = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Update { .. }));
-    assert_eq!(
-        updated,
-        Seen::Update {
-            project: PROJECT.to_owned(),
-            id: "ann-4".to_owned(),
-            comment: "Rename the button to Save".to_owned(),
-        }
-    );
+    assert_eq!(command["runId"], queued_run_id(2));
     log.extend(quiet(cx, &seen));
-    assert!(dispatches(&log).is_empty(), "no queued-run.edit: {log:?}");
-}
-
-/// ↑ on an annotation row sends that row only: one command naming its run.
-#[gpui_kit::test]
-fn send_now_on_an_annotation_row_sends_only_that_row(cx: &mut TestAppContext) {
-    let (mounted, seen) = mount_with_server(
-        cx,
-        DispatchReply::Accept,
-        CreateMode::Accept(Duration::ZERO),
-    );
-    // Idle with two annotations waiting (a declined start left them queued).
-    mounted.show(
-        cx,
-        THREAD,
-        queued_thread(
-            THREAD,
-            false,
-            &[
-                Queued::Annotation("ann-1", 1, "One"),
-                Queued::Annotation("ann-2", 2, "Two"),
-            ],
-        ),
-    );
-    assert_eq!(
-        mounted.rows(cx),
-        vec![(queued_run_id(0), true), (queued_run_id(1), true)]
-    );
-    mounted.click(cx, format!("chat-queue-steer-1-{}", queued_entry_id(1)));
-    let mut log = Vec::new();
-    wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Dispatch(_)));
-    log.extend(quiet(cx, &seen));
-    let sent = dispatches(&log);
-    assert_eq!(sent.len(), 1, "one command: {sent:?}");
-    assert_eq!(sent[0]["type"], "queued-run.start");
-    assert_eq!(sent[0]["runId"], queued_run_id(1));
-    assert!(annotation_calls(&log).is_empty());
+    assert_eq!(dispatches(&log).len(), 1, "one command: {log:?}");
+    assert!(annotation_calls(&log).is_empty(), "{log:?}");
 }
 
 /// A row leaves the pile when its run starts; the rest keep their places.
@@ -1431,24 +1252,20 @@ fn a_row_leaves_the_pile_when_its_run_starts(cx: &mut TestAppContext) {
     let mounted = mount(cx);
     mounted.show(cx, THREAD, queued_thread(THREAD, true, &MIXED));
     assert_eq!(mounted.rows(cx).len(), 4);
-    // The first turn ends and annotation #4's run starts: the server's queue is the other three.
+    // The first turn ends and annotation run #4 starts: the server's queue is the other three.
     let mut next = queued_thread(THREAD, true, &MIXED[1..]);
     next.revision += 10;
     mounted.show(cx, THREAD, next);
     assert_eq!(
         mounted.rows(cx),
-        vec![
-            (queued_run_id(0), false),
-            (queued_run_id(1), true),
-            (queued_run_id(2), false),
-        ]
+        (0..3).map(queued_run_id).collect::<Vec<_>>()
     );
     assert!(
         !mounted
             .row_labels(cx)
             .iter()
-            .any(|label| label.contains("Rename the button")),
-        "the started annotation's row is gone"
+            .any(|label| label.contains("(#4)")),
+        "the started run's row is gone"
     );
 }
 

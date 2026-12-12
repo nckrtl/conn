@@ -602,19 +602,9 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_dismiss_user_input(uint64_t ptr, Rus
 uint64_t uniffi_conn_ffi_fn_method_conncore_edit_queued_message(uint64_t ptr, RustBuffer thread_id, RustBuffer run_id, RustBuffer text, RustBuffer kept_attachment_ids, RustBuffer files
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ENQUEUE_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ENQUEUE_ANNOTATIONS
-uint64_t uniffi_conn_ffi_fn_method_conncore_enqueue_annotations(uint64_t ptr, RustBuffer project_id, RustBuffer thread_id, RustBuffer annotation_ids
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ENSURE_SCRATCH_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_ENSURE_SCRATCH_PROJECT
 uint64_t uniffi_conn_ffi_fn_method_conncore_ensure_scratch_project(uint64_t ptr
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_FOLLOW_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_FOLLOW_ANNOTATIONS
-void uniffi_conn_ffi_fn_method_conncore_follow_annotations(uint64_t ptr, RustBuffer project_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_INIT_GIT
@@ -680,11 +670,6 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_pull_request(uint64_t ptr, RustBuffe
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_RECONNECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_RECONNECT
 void uniffi_conn_ffi_fn_method_conncore_reconnect(uint64_t ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_REMOVE_QUEUED_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_REMOVE_QUEUED_ANNOTATIONS
-uint64_t uniffi_conn_ffi_fn_method_conncore_remove_queued_annotations(uint64_t ptr, RustBuffer project_id, RustBuffer ids
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_RENAME_THREAD
@@ -765,16 +750,6 @@ uint64_t uniffi_conn_ffi_fn_method_conncore_thread_details(uint64_t ptr, RustBuf
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_TURN_PATCH
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_TURN_PATCH
 uint64_t uniffi_conn_ffi_fn_method_conncore_turn_patch(uint64_t ptr, RustBuffer thread_id, int64_t turn
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_UNFOLLOW_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_UNFOLLOW_ANNOTATIONS
-void uniffi_conn_ffi_fn_method_conncore_unfollow_annotations(uint64_t ptr, RustBuffer project_id, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_UPDATE_QUEUED_ANNOTATION
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_UPDATE_QUEUED_ANNOTATION
-uint64_t uniffi_conn_ffi_fn_method_conncore_update_queued_annotation(uint64_t ptr, RustBuffer project_id, RustBuffer annotation_id, RustBuffer comment
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNCORE_VCS_STATUS
@@ -1903,21 +1878,9 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_edit_queued_message(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ENQUEUE_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ENQUEUE_ANNOTATIONS
-uint16_t uniffi_conn_ffi_checksum_method_conncore_enqueue_annotations(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ENSURE_SCRATCH_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_ENSURE_SCRATCH_PROJECT
 uint16_t uniffi_conn_ffi_checksum_method_conncore_ensure_scratch_project(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_FOLLOW_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_FOLLOW_ANNOTATIONS
-uint16_t uniffi_conn_ffi_checksum_method_conncore_follow_annotations(void
     
 );
 #endif
@@ -1996,12 +1959,6 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_pull_request(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_RECONNECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_RECONNECT
 uint16_t uniffi_conn_ffi_checksum_method_conncore_reconnect(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_REMOVE_QUEUED_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_REMOVE_QUEUED_ANNOTATIONS
-uint16_t uniffi_conn_ffi_checksum_method_conncore_remove_queued_annotations(void
     
 );
 #endif
@@ -2098,18 +2055,6 @@ uint16_t uniffi_conn_ffi_checksum_method_conncore_thread_details(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_TURN_PATCH
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_TURN_PATCH
 uint16_t uniffi_conn_ffi_checksum_method_conncore_turn_patch(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_UNFOLLOW_ANNOTATIONS
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_UNFOLLOW_ANNOTATIONS
-uint16_t uniffi_conn_ffi_checksum_method_conncore_unfollow_annotations(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_UPDATE_QUEUED_ANNOTATION
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNCORE_UPDATE_QUEUED_ANNOTATION
-uint16_t uniffi_conn_ffi_checksum_method_conncore_update_queued_annotation(void
     
 );
 #endif

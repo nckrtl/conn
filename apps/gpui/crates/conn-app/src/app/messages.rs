@@ -577,17 +577,8 @@ impl ConnApp {
         .detach();
     }
 
-    /// The selected thread's queue row for queued run `run_id`, when it is an annotation.
-    fn queued_annotation_row(&self, thread_id: &str, run_id: &str) -> Option<conn_state::QueueRow> {
-        self.thread(thread_id)?
-            .queue_rows(&self.annotations)
-            .into_iter()
-            .find(|row| row.run_id == run_id && row.annotation.is_some())
-    }
-
     /// The bin on a queue row: removes a queued message from the selected thread's queue
-    /// (`queued-run.cancel`), or removes an annotation (`annotations.remove`), which takes its
-    /// run with it.
+    /// (`queued-run.cancel`).
     pub(crate) fn cancel_queued_message(&mut self, run_id: &str, cx: &mut Context<'_, Self>) {
         let (Some(connection), Some(thread_id)) = (
             self.context_connection(),
@@ -595,16 +586,6 @@ impl ConnApp {
         ) else {
             return;
         };
-        if let Some(row) = self.queued_annotation_row(&thread_id, run_id) {
-            let request = row.bin(&thread_id);
-            self.send_annotation_request(
-                connection,
-                request,
-                Some("Could not remove the annotation"),
-                cx,
-            );
-            return;
-        }
         let command = match crate::commands::cancel_queued_run(&thread_id, run_id) {
             Ok(cmd) => cmd,
             Err(err) => {
@@ -684,8 +665,7 @@ impl ConnApp {
         .detach();
     }
 
-    /// Saves edits to a queued message (`queued-run.edit`), or a queued annotation's new comment
-    /// (`annotations.update`).
+    /// Saves edits to a queued message (`queued-run.edit`).
     pub(crate) fn edit_queued_message(
         &mut self,
         run_id: &str,
@@ -699,17 +679,6 @@ impl ConnApp {
         ) else {
             return;
         };
-        if let Some(row) = self.queued_annotation_row(&thread_id, run_id) {
-            if let Some(request) = row.edit_annotation(text) {
-                self.send_annotation_request(
-                    connection,
-                    request,
-                    Some("Could not update the annotation"),
-                    cx,
-                );
-            }
-            return;
-        }
         let command = match crate::commands::edit_queued_run(&thread_id, run_id, text, attachments)
         {
             Ok(cmd) => cmd,

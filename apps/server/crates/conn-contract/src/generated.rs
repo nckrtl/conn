@@ -5168,10 +5168,32 @@ pub struct OrchestrationV2Run {
 }
 
 /// Conn: what an `OrchestrationV2Run` sends. A run without `kind` sends its message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// `annotation` is legacy: servers before 0.7.5 queued annotation runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum OrchestrationV2RunKind {
-    #[serde(rename = "annotation")]
     Annotation,
+    /// A kind this client does not know. It keeps the wire string, so a run from a newer server
+    /// decodes and serializes back unchanged (the thread cache stores it).
+    Other(String),
+}
+
+impl Serialize for OrchestrationV2RunKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Annotation => "annotation",
+            Self::Other(kind) => kind,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for OrchestrationV2RunKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let kind = String::deserialize(deserializer)?;
+        Ok(match kind.as_str() {
+            "annotation" => Self::Annotation,
+            _ => Self::Other(kind),
+        })
+    }
 }
 
 /// Conn: one annotation of an annotation run, as the server last read it.

@@ -405,9 +405,6 @@ pub(crate) struct ChatView {
     editing_queued_run_id: Option<String>,
     /// The queued-message tray above the composer: its menu, drag and scroll.
     queue: queue_tray::QueueState,
-    /// The queued annotations of the open thread: each annotation run's comment, by run id. The
-    /// pile draws those runs as annotation rows.
-    queued_annotations: std::collections::HashMap<String, String>,
     /// Messages on their way to the server, which the tray shows below the queued ones.
     pending_sends: Vec<PendingSendRow>,
     composer: Entity<Composer>,
@@ -736,7 +733,6 @@ impl ChatView {
             toc_pinned_slot: None,
             editing_queued_run_id: None,
             queue: queue_tray::QueueState::new(),
-            queued_annotations: std::collections::HashMap::new(),
             pending_sends: Vec::new(),
             composer,
             _input_sub: input_sub,

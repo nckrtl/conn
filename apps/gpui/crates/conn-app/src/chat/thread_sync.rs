@@ -53,7 +53,6 @@ impl ChatView {
             self.toc_hovered_slot = None;
             self.toc_pinned_slot = None;
             self.editing_queued_run_id = None;
-            self.queued_annotations.clear();
             self.reset_card_state();
             self.list_state.reset(0);
             self.list_state.set_follow_mode(FollowMode::Tail);
@@ -153,14 +152,6 @@ impl ChatView {
             c.clear_edit_queued_if_missing(&queued_run_ids, cx);
         });
 
-        // Annotation runs show as annotation rows, with the comment as their text (the run's
-        // message holds the server's prompt).
-        self.queued_annotations = thread
-            .queue_rows(&[])
-            .into_iter()
-            .filter(|row| row.annotation.is_some())
-            .map(|row| (row.run_id, row.text))
-            .collect();
         self.has_thread = true;
         self.synchronized = thread.synchronized;
         self.working = thread.working;

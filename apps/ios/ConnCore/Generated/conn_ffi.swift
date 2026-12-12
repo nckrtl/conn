@@ -755,17 +755,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func editQueuedMessage(threadId: String, runId: String, text: String, keptAttachmentIds: [String]?, files: [FfiComposerFile]) async throws 
     
     /**
-     * Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
-     * thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
-     * already queued or done gets none. The session needs `orchestration:operate`.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
-     */
-    func enqueueAnnotations(projectId: String, threadId: String, annotationIds: [String]) async throws  -> [String]
-    
-    /**
      * Ensures the server's General / scratch project (`projects.ensureScratch`, `"No project"`)
      * exists and returns its `project_id`.
      *
@@ -774,12 +763,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
      */
     func ensureScratchProject() async throws  -> String
-    
-    /**
-     * Follows `project_id`'s annotation list (`annotations.subscribe`), so its queue rows get
-     * page labels. Resubscribes after a reconnect.
-     */
-    func followAnnotations(projectId: String) 
     
     /**
      * `Initialize Git` for a plain folder (`vcs.init`), as desktop's details card does.
@@ -880,16 +863,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func reconnect() 
     
     /**
-     * Bin on an annotation row: removes `ids` (the row's `annotation.ids`), which cancels its
-     * queued run (`annotations.remove`).
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
-     */
-    func removeQueuedAnnotations(projectId: String, ids: [String]) async throws 
-    
-    /**
      * Renames `thread_id` to `title` (`thread.metadata.update`).
      *
      * # Errors
@@ -899,7 +872,7 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func renameThread(threadId: String, title: String) async throws 
     
     /**
-     * Moves a queued run of either kind to sit right before `before_run_id`, or last when it is
+     * Moves a queued run to sit right before `before_run_id`, or last when it is
      * `None` (`queued-run.reorder`). Move up, move down and drag all use it.
      *
      * # Errors
@@ -1020,22 +993,6 @@ public protocol ConnCoreProtocol: AnyObject, Sendable {
     func threadDetails(threadId: String) async  -> FfiThreadDetails?
     
     func turnPatch(threadId: String, turn: Int64) async throws  -> [FfiFilePatch]
-    
-    /**
-     * Stops following `project_id`'s annotation list.
-     */
-    func unfollowAnnotations(projectId: String) 
-    
-    /**
-     * Edit on an annotation row: replaces the annotation's comment (`annotations.update`). The
-     * queued run picks it up.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::InvalidInput`] for a blank comment; otherwise the mapped
-     * transport/RPC error.
-     */
-    func updateQueuedAnnotation(projectId: String, annotationId: String, comment: String) async throws 
     
     /**
      * The Git facts of `cwd` for the details sheet (`vcs.refreshStatus`, local only).
@@ -1378,31 +1335,6 @@ open func editQueuedMessage(threadId: String, runId: String, text: String, keptA
 }
     
     /**
-     * Queues existing annotations in `thread_id`, one run each (`annotations.enqueue`): a new
-     * thread's draft pins right after launch, or a recovery. Returns the queued run ids; an id
-     * already queued or done gets none. The session needs `orchestration:operate`.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
-     */
-open func enqueueAnnotations(projectId: String, threadId: String, annotationIds: [String])async throws  -> [String]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_conncore_enqueue_annotations(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(projectId),FfiConverterString.lower(threadId),FfiConverterSequenceString.lower(annotationIds)
-                )
-            },
-            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
-            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
-            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceString.lift,
-            errorHandler: FfiConverterTypeFfiError_lift
-        )
-}
-    
-    /**
      * Ensures the server's General / scratch project (`projects.ensureScratch`, `"No project"`)
      * exists and returns its `project_id`.
      *
@@ -1424,19 +1356,6 @@ open func ensureScratchProject()async throws  -> String  {
             liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
-}
-    
-    /**
-     * Follows `project_id`'s annotation list (`annotations.subscribe`), so its queue rows get
-     * page labels. Resubscribes after a reconnect.
-     */
-open func followAnnotations(projectId: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_conncore_follow_annotations(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(projectId),uniffiCallStatus
-    )
-}
 }
     
     /**
@@ -1700,30 +1619,6 @@ open func reconnect()  {try! rustCall() {
 }
     
     /**
-     * Bin on an annotation row: removes `ids` (the row's `annotation.ids`), which cancels its
-     * queued run (`annotations.remove`).
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::Closed`] if disconnected, or the mapped transport/RPC [`FfiError`].
-     */
-open func removeQueuedAnnotations(projectId: String, ids: [String])async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_conncore_remove_queued_annotations(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(projectId),FfiConverterSequenceString.lower(ids)
-                )
-            },
-            pollFunc: ffi_conn_ffi_rust_future_poll_void,
-            completeFunc: ffi_conn_ffi_rust_future_complete_void,
-            freeFunc: ffi_conn_ffi_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeFfiError_lift
-        )
-}
-    
-    /**
      * Renames `thread_id` to `title` (`thread.metadata.update`).
      *
      * # Errors
@@ -1747,7 +1642,7 @@ open func renameThread(threadId: String, title: String)async throws   {
 }
     
     /**
-     * Moves a queued run of either kind to sit right before `before_run_id`, or last when it is
+     * Moves a queued run to sit right before `before_run_id`, or last when it is
      * `None` (`queued-run.reorder`). Move up, move down and drag all use it.
      *
      * # Errors
@@ -2062,43 +1957,6 @@ open func turnPatch(threadId: String, turn: Int64)async throws  -> [FfiFilePatch
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeFfiFilePatch.lift,
-            errorHandler: FfiConverterTypeFfiError_lift
-        )
-}
-    
-    /**
-     * Stops following `project_id`'s annotation list.
-     */
-open func unfollowAnnotations(projectId: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_conncore_unfollow_annotations(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(projectId),uniffiCallStatus
-    )
-}
-}
-    
-    /**
-     * Edit on an annotation row: replaces the annotation's comment (`annotations.update`). The
-     * queued run picks it up.
-     *
-     * # Errors
-     *
-     * Returns [`FfiError::InvalidInput`] for a blank comment; otherwise the mapped
-     * transport/RPC error.
-     */
-open func updateQueuedAnnotation(projectId: String, annotationId: String, comment: String)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_conn_ffi_fn_method_conncore_update_queued_annotation(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(projectId),FfiConverterString.lower(annotationId),FfiConverterString.lower(comment)
-                )
-            },
-            pollFunc: ffi_conn_ffi_rust_future_poll_void,
-            completeFunc: ffi_conn_ffi_rust_future_complete_void,
-            freeFunc: ffi_conn_ffi_rust_future_free_void,
-            liftFunc: { $0 },
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -10069,102 +9927,7 @@ public func FfiConverterTypeFfiQuestionPanelOption_lower(_ value: FfiQuestionPan
 
 
 /**
- * What an annotation row draws (`conn_state::AnnotationRow`).
- */
-public struct FfiQueueAnnotation: Equatable, Hashable {
-    public var projectId: String
-    public var id: String
-    public var number: Int64
-    public var comment: String
-    public var status: FfiAnnotationStatus
-    public var question: Bool
-    /**
-     * The page or device the pin sits on; `None` until the project's annotation list
-     * ([`crate::ConnCore::follow_annotations`]) holds it.
-     */
-    public var pageLabel: String?
-    /**
-     * Every annotation id the run sends; bin removes them all.
-     */
-    public var ids: [String]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(projectId: String, id: String, number: Int64, comment: String, status: FfiAnnotationStatus, question: Bool, 
-        /**
-         * The page or device the pin sits on; `None` until the project's annotation list
-         * ([`crate::ConnCore::follow_annotations`]) holds it.
-         */pageLabel: String?, 
-        /**
-         * Every annotation id the run sends; bin removes them all.
-         */ids: [String]) {
-        self.projectId = projectId
-        self.id = id
-        self.number = number
-        self.comment = comment
-        self.status = status
-        self.question = question
-        self.pageLabel = pageLabel
-        self.ids = ids
-    }
-
-    
-
-    
-}
-
-#if compiler(>=6)
-extension FfiQueueAnnotation: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiQueueAnnotation: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQueueAnnotation {
-        return
-            try FfiQueueAnnotation(
-                projectId: FfiConverterString.read(from: &buf), 
-                id: FfiConverterString.read(from: &buf), 
-                number: FfiConverterInt64.read(from: &buf), 
-                comment: FfiConverterString.read(from: &buf), 
-                status: FfiConverterTypeFfiAnnotationStatus.read(from: &buf), 
-                question: FfiConverterBool.read(from: &buf), 
-                pageLabel: FfiConverterOptionString.read(from: &buf), 
-                ids: FfiConverterSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: FfiQueueAnnotation, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.projectId, into: &buf)
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterInt64.write(value.number, into: &buf)
-        FfiConverterString.write(value.comment, into: &buf)
-        FfiConverterTypeFfiAnnotationStatus.write(value.status, into: &buf)
-        FfiConverterBool.write(value.question, into: &buf)
-        FfiConverterOptionString.write(value.pageLabel, into: &buf)
-        FfiConverterSequenceString.write(value.ids, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiQueueAnnotation_lift(_ buf: RustBuffer) throws -> FfiQueueAnnotation {
-    return try FfiConverterTypeFfiQueueAnnotation.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiQueueAnnotation_lower(_ value: FfiQueueAnnotation) -> RustBuffer {
-    return FfiConverterTypeFfiQueueAnnotation.lower(value)
-}
-
-
-/**
- * One queue row (`conn_state::QueueRow`).
+ * One queue row (`conn_state::QueueRow`): a queued run's message.
  */
 public struct FfiQueueRow: Equatable, Hashable {
     /**
@@ -10173,34 +9936,30 @@ public struct FfiQueueRow: Equatable, Hashable {
     public var entryId: String
     public var runId: String
     public var messageId: String
-    public var kind: FfiQueueRowKind
     /**
-     * The message text, or the annotation's comment.
+     * The message text.
      */
     public var text: String
     public var createdAt: String
     public var createdByAgent: Bool
     public var attachments: [FfiAttachment]
-    public var annotation: FfiQueueAnnotation?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(
         /**
          * The row's `QueuedUser` entry id.
-         */entryId: String, runId: String, messageId: String, kind: FfiQueueRowKind, 
+         */entryId: String, runId: String, messageId: String, 
         /**
-         * The message text, or the annotation's comment.
-         */text: String, createdAt: String, createdByAgent: Bool, attachments: [FfiAttachment], annotation: FfiQueueAnnotation?) {
+         * The message text.
+         */text: String, createdAt: String, createdByAgent: Bool, attachments: [FfiAttachment]) {
         self.entryId = entryId
         self.runId = runId
         self.messageId = messageId
-        self.kind = kind
         self.text = text
         self.createdAt = createdAt
         self.createdByAgent = createdByAgent
         self.attachments = attachments
-        self.annotation = annotation
     }
 
     
@@ -10222,12 +9981,10 @@ public struct FfiConverterTypeFfiQueueRow: FfiConverterRustBuffer {
                 entryId: FfiConverterString.read(from: &buf), 
                 runId: FfiConverterString.read(from: &buf), 
                 messageId: FfiConverterString.read(from: &buf), 
-                kind: FfiConverterTypeFfiQueueRowKind.read(from: &buf), 
                 text: FfiConverterString.read(from: &buf), 
                 createdAt: FfiConverterString.read(from: &buf), 
                 createdByAgent: FfiConverterBool.read(from: &buf), 
-                attachments: FfiConverterSequenceTypeFfiAttachment.read(from: &buf), 
-                annotation: FfiConverterOptionTypeFfiQueueAnnotation.read(from: &buf)
+                attachments: FfiConverterSequenceTypeFfiAttachment.read(from: &buf)
         )
     }
 
@@ -10235,12 +9992,10 @@ public struct FfiConverterTypeFfiQueueRow: FfiConverterRustBuffer {
         FfiConverterString.write(value.entryId, into: &buf)
         FfiConverterString.write(value.runId, into: &buf)
         FfiConverterString.write(value.messageId, into: &buf)
-        FfiConverterTypeFfiQueueRowKind.write(value.kind, into: &buf)
         FfiConverterString.write(value.text, into: &buf)
         FfiConverterString.write(value.createdAt, into: &buf)
         FfiConverterBool.write(value.createdByAgent, into: &buf)
         FfiConverterSequenceTypeFfiAttachment.write(value.attachments, into: &buf)
-        FfiConverterOptionTypeFfiQueueAnnotation.write(value.annotation, into: &buf)
     }
 }
 
@@ -12786,8 +12541,8 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
      */
     public var turnAgents: FfiTurnAgents?
     /**
-     * The queue's rows, messages and annotations, in the server's queue order. A row's
-     * `QueuedUser` entry is also in `entries`.
+     * The queue's rows in the server's queue order. A row's `QueuedUser` entry is also in
+     * `entries`.
      */
     public var queueRows: [FfiQueueRow]
 
@@ -12821,8 +12576,8 @@ public struct FfiThreadSnapshot: Equatable, Hashable {
          * (Conn mobile's `deriveThreadTurnSubagents`); `None` when the capsule hides.
          */turnAgents: FfiTurnAgents?, 
         /**
-         * The queue's rows, messages and annotations, in the server's queue order. A row's
-         * `QueuedUser` entry is also in `entries`.
+         * The queue's rows in the server's queue order. A row's `QueuedUser` entry is also in
+         * `entries`.
          */queueRows: [FfiQueueRow]) {
         self.hasEarlier = hasEarlier
         self.loadingEarlier = loadingEarlier
@@ -14074,82 +13829,6 @@ public func FfiConverterTypeFfiAgentState_lift(_ buf: RustBuffer) throws -> FfiA
 #endif
 public func FfiConverterTypeFfiAgentState_lower(_ value: FfiAgentState) -> RustBuffer {
     return FfiConverterTypeFfiAgentState.lower(value)
-}
-
-
-
-/**
- * An annotation's state as its queue row shows it.
- */
-
-public enum FfiAnnotationStatus: Equatable, Hashable {
-    
-    case todo
-    case inProgress
-    case done
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension FfiAnnotationStatus: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiAnnotationStatus: FfiConverterRustBuffer {
-    typealias SwiftType = FfiAnnotationStatus
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAnnotationStatus {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .todo
-        
-        case 2: return .inProgress
-        
-        case 3: return .done
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: FfiAnnotationStatus, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .todo:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .inProgress:
-            writeInt(&buf, Int32(2))
-        
-        
-        case .done:
-            writeInt(&buf, Int32(3))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiAnnotationStatus_lift(_ buf: RustBuffer) throws -> FfiAnnotationStatus {
-    return try FfiConverterTypeFfiAnnotationStatus.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiAnnotationStatus_lower(_ value: FfiAnnotationStatus) -> RustBuffer {
-    return FfiConverterTypeFfiAnnotationStatus.lower(value)
 }
 
 
@@ -16860,75 +16539,6 @@ public func FfiConverterTypeFfiPullRequestState_lower(_ value: FfiPullRequestSta
 
 
 /**
- * What a queued run sends.
- */
-
-public enum FfiQueueRowKind: Equatable, Hashable {
-    
-    case message
-    case annotation
-
-
-
-
-
-}
-
-#if compiler(>=6)
-extension FfiQueueRowKind: Sendable {}
-#endif
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeFfiQueueRowKind: FfiConverterRustBuffer {
-    typealias SwiftType = FfiQueueRowKind
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiQueueRowKind {
-        let variant: Int32 = try readInt(&buf)
-        switch variant {
-        
-        case 1: return .message
-        
-        case 2: return .annotation
-        
-        default: throw UniffiInternalError.unexpectedEnumCase
-        }
-    }
-
-    public static func write(_ value: FfiQueueRowKind, into buf: inout [UInt8]) {
-        switch value {
-        
-        
-        case .message:
-            writeInt(&buf, Int32(1))
-        
-        
-        case .annotation:
-            writeInt(&buf, Int32(2))
-        
-        }
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiQueueRowKind_lift(_ buf: RustBuffer) throws -> FfiQueueRowKind {
-    return try FfiConverterTypeFfiQueueRowKind.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeFfiQueueRowKind_lower(_ value: FfiQueueRowKind) -> RustBuffer {
-    return FfiConverterTypeFfiQueueRowKind.lower(value)
-}
-
-
-
-/**
  * A thread row's status badge, highest priority first (Nick, 2026-12-06): Approval, Question,
  * the goal's state, then Failed, Waiting, Working and an unseen Done.
  */
@@ -19566,30 +19176,6 @@ fileprivate struct FfiConverterOptionTypeFfiQuestionPanel: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeFfiQueueAnnotation: FfiConverterRustBuffer {
-    typealias SwiftType = FfiQueueAnnotation?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeFfiQueueAnnotation.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeFfiQueueAnnotation.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeFfiSavedSession: FfiConverterRustBuffer {
     typealias SwiftType = FfiSavedSession?
 
@@ -22065,13 +21651,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_edit_queued_message() != 22144) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_enqueue_annotations() != 46239) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_conn_ffi_checksum_method_conncore_ensure_scratch_project() != 24904) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_conncore_follow_annotations() != 12371) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_init_git() != 43788) {
@@ -22113,13 +21693,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_conncore_reconnect() != 9304) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_remove_queued_annotations() != 27476) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_conn_ffi_checksum_method_conncore_rename_thread() != 26659) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_conncore_reorder_queued_run() != 51186) {
+    if (uniffi_conn_ffi_checksum_method_conncore_reorder_queued_run() != 36507) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_respond_approval() != 37163) {
@@ -22162,12 +21739,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_turn_patch() != 19061) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_conncore_unfollow_annotations() != 7617) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_conncore_update_queued_annotation() != 9241) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_conncore_vcs_status() != 59543) {

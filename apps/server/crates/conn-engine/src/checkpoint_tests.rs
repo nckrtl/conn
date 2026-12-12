@@ -1878,8 +1878,18 @@ async fn portable_rollback_starts_a_new_native_conversation_with_only_kept_histo
         dispatch(&engine, message("t1", "command", slash)).await;
         run_to_end(&engine, "t1", "run:t1:3").await;
         assert_eq!(provider.prompts.lock().unwrap().last().unwrap(), slash);
+        assert_eq!(
+            provider.closed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{driver}: resumed turn after portable rollback must keep the live session open"
+        );
         dispatch(&engine, message("t1", "after", "next question")).await;
         run_to_end(&engine, "t1", "run:t1:4").await;
+        assert_eq!(
+            provider.closed.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{driver}: kept-history turn after portable rollback must keep the live session open"
+        );
         dispatch(&engine, message("t1", "again", "later")).await;
         run_to_end(&engine, "t1", "run:t1:5").await;
         let prompts = provider.prompts.lock().unwrap();

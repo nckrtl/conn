@@ -10,11 +10,10 @@ import type {
   InsightsPeriod,
   InsightsSummary,
   InsightsWeek,
-  ProjectTaskInsights,
   TaskInsights,
 } from "@/types";
 import { formatDuration, formatIsoMs, formatTokens, jsRound, parseDateMs } from "./format";
-import { decodeOmegaInsights } from "./omega";
+import { decodeOmegaInsights, decodeProjectInsights } from "./omega";
 
 export type InsightUnit = "percent" | "points" | "raw";
 export type InsightBetter = "lower" | "higher" | "neutral";
@@ -463,7 +462,10 @@ export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): 
     const date = typeof b[key] === "string" ? (b[key] as string) : typeof b.date === "string" ? b.date : null;
     if (!date) return null;
     const values = (b.values && typeof b.values === "object" ? b.values : b) as InsightsSummary;
-    return { date, merged: num(b.merged) ?? num(values.merged) ?? 0, values };
+    // Like the native decoder: a bucket needs `merged` or `completed` (Orbit Omega may send only that).
+    const merged = num(b.merged) ?? num(values.merged);
+    if (merged === null && num(values.completed) === null) return null;
+    return { date, merged: merged ?? 0, values };
   };
   const rows = <T>(value: unknown, map: (entry: unknown) => T | null): T[] =>
     Array.isArray(value) ? value.map(map).filter((x): x is T => x !== null) : [];
@@ -472,18 +474,9 @@ export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): 
     unknown
   >;
   const decodedPeriod = isInsightsPeriod(obj.period) ? obj.period : period;
-  // Omega's per-Project insights, kept only when the answer carries them.
-  const projects = Array.isArray(obj.projects)
-    ? rows(obj.projects, (entry) =>
-        entry &&
-        typeof entry === "object" &&
-        typeof (entry as ProjectTaskInsights).project_id === "number" &&
-        (entry as ProjectTaskInsights).throughput &&
-        typeof (entry as ProjectTaskInsights).throughput === "object"
-          ? (entry as ProjectTaskInsights)
-          : null,
-      )
-    : undefined;
+  // Omega's per-Project insights, kept only when the answer carries them. Rows decode as strictly
+  // as Omega's own answer, so a malformed row is dropped, as in the native decoder.
+  const projects = Array.isArray(obj.projects) ? rows(obj.projects, decodeProjectInsights) : undefined;
   return {
     period: decodedPeriod,
     current: summary(obj.current),

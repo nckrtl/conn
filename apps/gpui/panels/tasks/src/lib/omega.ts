@@ -334,7 +334,7 @@ export async function hydrateTaskWorkspaces<T extends TaskSummary>(
   return hydrateWorkspaces(tasks, rows);
 }
 
-function decodeProjectInsights(row: unknown): ProjectTaskInsights | null {
+export function decodeProjectInsights(row: unknown): ProjectTaskInsights | null {
   if (!isObject(row) || !isInteger(row.project_id)) return null;
   const t = row.throughput;
   const c = row.cycle_time_seconds;

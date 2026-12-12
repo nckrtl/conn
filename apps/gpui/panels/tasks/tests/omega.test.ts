@@ -321,3 +321,49 @@ describe("completed tasks that have not merged yet", () => {
     });
   }
 });
+
+describe("summary envelope edge cases match the native decoder", () => {
+  const wire = (projects: unknown, daily: unknown[] = []) => ({
+    data: { period: "7d", current: { tasks: 2, merged: 0 }, previous: {}, daily, projects },
+  });
+  const goodProject = {
+    project_id: 8,
+    throughput: { completed: 2, failed: 0, merged: 0 },
+    cycle_time_seconds: { samples: 0, p50: null, p90: null, p95: null },
+    review_rounds: 0,
+    failure_causes: {},
+  };
+
+  test("drops malformed project rows and keeps the merges hint", () => {
+    const insights = decodeTaskInsights(wire([{ project_id: 7, throughput: {} }]), "7d")!;
+    expect(insights.projects).toEqual([]);
+    expect(insightHint("completed", insights)).toStartWith("Tasks that merged in the period.");
+    const mixed = decodeTaskInsights(wire([{ project_id: 7, throughput: {} }, goodProject]), "7d")!;
+    expect(mixed.projects?.map((p) => p.project_id)).toEqual([8]);
+  });
+
+  test("ignores projects that are not an array", () => {
+    for (const projects of [7, "seven", { project_id: 7 }]) {
+      const insights = decodeTaskInsights(wire(projects), "7d")!;
+      expect(insights).not.toBeNull();
+      expect(insights.projects).toBeUndefined();
+    }
+  });
+
+  test("keeps buckets with completed but no merged, drops buckets with neither", () => {
+    const insights = decodeTaskInsights(
+      wire(undefined, [
+        { date: "2026-11-17", completed: 2 },
+        { date: "2026-11-18", completed: 1, merged: null },
+        { date: "2026-11-19", merged: 3 },
+        { date: "2026-11-20", tasks: 4 },
+      ]),
+      "7d",
+    )!;
+    expect(insights.daily.map((b) => [b.date, b.merged, b.values.completed ?? null])).toEqual([
+      ["2026-11-17", 0, 2],
+      ["2026-11-18", 0, 1],
+      ["2026-11-19", 3, null],
+    ]);
+  });
+});

@@ -13,7 +13,14 @@ import {
 } from "@/lib/board";
 import { normalizeTaskDetail } from "@/lib/detail";
 import { decodeTaskInsights, insightsShownFor } from "@/lib/insights";
-import { type GatewayAnswer, failedReadEffect, readTaskList, unreachableError } from "@/lib/loading";
+import {
+  type GatewayAnswer,
+  failedListReadEffect,
+  failedReadEffect,
+  publishListRead,
+  readTaskList,
+  unreachableError,
+} from "@/lib/loading";
 import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
@@ -90,8 +97,8 @@ export function App() {
   const detailReqIdRef = useRef(0);
 
   const selectedTaskId = navigation?.taskId ?? null;
-  const stateRef = useRef({ bridge, context, tasks, insights, settings, query, selectedTaskId, detail });
-  stateRef.current = { bridge, context, tasks, insights, settings, query, selectedTaskId, detail };
+  const stateRef = useRef({ bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail });
+  stateRef.current = { bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail };
 
   const setBridgeIfChanged = useCallback((next: ConnPanelBridgeConfig) => {
     setBridge((prev) => (prev && prev.url === next.url && prev.token === next.token ? prev : next));
@@ -111,26 +118,32 @@ export function App() {
     const reqId = ++listReqIdRef.current;
     const hadTasks = stateRef.current.tasks.length > 0;
     if (!quiet && !hadTasks) setListLoaded(false);
-    const settle = () => {
+    // React state for the render, and the snapshot the WebMCP tools read right away.
+    const settle = (next: TaskSummary[] | null) => {
+      if (next) setTasks(next);
       setListLoaded(true);
-      listReady.current.resolve();
+      publishListRead(stateRef.current, next, listReady.current.resolve);
     };
     const result = await readTaskList((path) => gatewayAnswer(activeBridge, path));
     if (reqId !== listReqIdRef.current) return;
     if (!result.ok) {
-      const effect = failedReadEffect(result.error, { quiet, hasData: stateRef.current.tasks.length > 0 });
-      if (effect.clearData) setTasks([]);
+      const effect = failedListReadEffect(result.error, { quiet, hasData: stateRef.current.tasks.length > 0 });
       if (effect.showError) setListError(result.error);
-      settle();
+      if (effect.clearOpenTask) {
+        // Revoked access or disabled Tasks: an open task must not stay readable either.
+        setDetail(null);
+        setDetailError(result.error);
+        stateRef.current.detail = null;
+      }
+      settle(effect.clearTasks ? [] : null);
       return;
     }
     // Omega links Instances by ID; read their workspaces best-effort.
     const hydrated = await hydrateTaskWorkspaces(result.tasks, (path) => gatewayJson(activeBridge, path));
     if (reqId !== listReqIdRef.current) return;
-    setTasks(hydrated);
     setListError(null);
     setNowMs(Date.now());
-    settle();
+    settle(hydrated);
   }, []);
 
   const fetchInsights = useCallback(

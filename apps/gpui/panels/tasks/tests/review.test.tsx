@@ -8,7 +8,14 @@ import { DEFAULT_BOARD_SETTINGS, extractTasksPage, isPermanentTasksError } from 
 import { normalizeTaskDetail } from "../src/lib/detail";
 import { formatChartDateLabel, formatRelativeTimeLabel, parseDateMs } from "../src/lib/format";
 import { decodeTaskInsights, insightHint, insightsShownFor } from "../src/lib/insights";
-import { type GatewayAnswer, failedReadEffect, readTaskList } from "../src/lib/loading";
+import {
+  type GatewayAnswer,
+  type ListSnapshot,
+  failedListReadEffect,
+  failedReadEffect,
+  publishListRead,
+  readTaskList,
+} from "../src/lib/loading";
 import { decodeTasksPage } from "../src/lib/omega";
 import { buildTasksTools } from "../src/lib/tools";
 import type { TaskDetail, TaskInsights, TaskSummary } from "../src/types";
@@ -253,14 +260,26 @@ describe("board pagination", () => {
 });
 
 describe("cold-boot list_tasks", () => {
-  test("waits for the first board read instead of answering with an empty board", async () => {
-    let tasks: TaskSummary[] = [];
-    let ready!: () => void;
+  /**
+   * Models the App: `rendered` is React state, which reaches the snapshot the tools read
+   * (`stateRef.current`) only when React renders, a macrotask later. The first board read
+   * publishes to the snapshot itself before it wakes the waiting tool call.
+   */
+  function coldBoot() {
+    const snapshot: ListSnapshot & { query: string; settings: typeof DEFAULT_BOARD_SETTINGS; insights: null } = {
+      tasks: [],
+      listLoaded: false,
+      query: "",
+      settings: DEFAULT_BOARD_SETTINGS,
+      insights: null,
+    };
+    let rendered: TaskSummary[] = [];
+    let wake!: () => void;
     const listReady = new Promise<void>((done) => {
-      ready = done;
+      wake = done;
     });
     const tools = buildTasksTools({
-      state: () => ({ tasks, query: "", settings: DEFAULT_BOARD_SETTINGS, insights: null }),
+      state: () => snapshot,
       whenListReady: () => listReady,
       openTask: () => {},
       showBoard: () => {},
@@ -268,15 +287,71 @@ describe("cold-boot list_tasks", () => {
       updateSettings: () => {},
       fetchInsights: async () => null,
     });
-    const pending = tools.find((t) => t.name === "list_tasks")!.execute({}) as Promise<{ total: number }>;
+    const finishRead = (tasks: TaskSummary[] | null) => {
+      // setTasks: React renders later and only then copies its state into the snapshot.
+      if (tasks) rendered = tasks;
+      setTimeout(() => {
+        snapshot.tasks = rendered;
+      }, 0);
+      publishListRead(snapshot, tasks, wake);
+    };
+    const listTasks = (input: Record<string, unknown> = {}) =>
+      tools.find((t) => t.name === "list_tasks")!.execute(input) as Promise<{ total: number; tasks: TaskSummary[] }>;
+    return { snapshot, finishRead, listTasks };
+  }
+
+  test("waits for the first board read and sees it before React renders", async () => {
+    const boot = coldBoot();
+    const pending = boot.listTasks();
     let settled = false;
     void pending.then(() => {
       settled = true;
     });
     await Promise.resolve();
     expect(settled).toBe(false);
-    tasks = [decodeTasksPage({ data: [row(1)] })!.rows[0]!];
-    ready();
+    boot.finishRead(decodeTasksPage({ data: [row(1), row(2)] })!.rows);
+    const answer = await pending;
+    expect(answer.total).toBe(2);
+    expect(boot.snapshot.listLoaded).toBe(true);
+  });
+
+  test("a permanent failure on the first read publishes an empty board, not stale tasks", async () => {
+    const boot = coldBoot();
+    boot.snapshot.tasks = decodeTasksPage({ data: [row(9)] })!.rows;
+    const pending = boot.listTasks();
+    const effect = failedListReadEffect({ status: 403, code: "node_access.required" }, { quiet: true, hasData: true });
+    boot.finishRead(effect.clearTasks ? [] : null);
+    expect((await pending).total).toBe(0);
+  });
+
+  test("a transient failure keeps the board the snapshot already has", async () => {
+    const boot = coldBoot();
+    boot.snapshot.tasks = decodeTasksPage({ data: [row(9)] })!.rows;
+    const pending = boot.listTasks();
+    const effect = failedListReadEffect({ status: 503, code: null }, { quiet: true, hasData: true });
+    boot.finishRead(effect.clearTasks ? [] : null);
     expect((await pending).total).toBe(1);
+  });
+});
+
+describe("permanent board errors close the open task", () => {
+  test("revoked access, disabled Tasks or a lost Node clear the board and the open task", () => {
+    for (const error of [
+      { status: 401, code: null },
+      { status: 403, code: "peer.identity_unknown" },
+      { status: 403, code: "node_access.required" },
+      { status: 409, code: "extension.disabled" },
+    ]) {
+      expect(failedListReadEffect(error, { quiet: true, hasData: true })).toEqual({
+        showError: true,
+        clearTasks: true,
+        clearOpenTask: true,
+      });
+    }
+    expect(failedListReadEffect({ status: 502, code: null }, { quiet: true, hasData: true })).toEqual({
+      showError: false,
+      clearTasks: false,
+      clearOpenTask: false,
+    });
   });
 });

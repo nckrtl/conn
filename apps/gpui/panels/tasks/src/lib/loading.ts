@@ -75,3 +75,34 @@ export function failedReadEffect(
   const permanent = isPermanentTasksError(error);
   return { showError: !read.quiet || !read.hasData || permanent, clearData: permanent };
 }
+
+/**
+ * What a failed board read does. On top of `failedReadEffect`, a permanent failure (revoked
+ * access, Tasks turned off) also closes the open task, so none of its data stays on screen or
+ * readable through WebMCP.
+ */
+export function failedListReadEffect(
+  error: Pick<TasksError, "status" | "code">,
+  read: { quiet: boolean; hasData: boolean },
+): { showError: boolean; clearTasks: boolean; clearOpenTask: boolean } {
+  const effect = failedReadEffect(error, read);
+  return { showError: effect.showError, clearTasks: effect.clearData, clearOpenTask: effect.clearData };
+}
+
+/** The board state WebMCP tools read, kept current outside React's render cycle. */
+export interface ListSnapshot {
+  tasks: TaskSummary[];
+  listLoaded: boolean;
+}
+
+/**
+ * Publishes a finished board read to the snapshot the WebMCP tools read, then wakes whoever waits
+ * for the first read. React renders the new state later, so a cold-boot `list_tasks` woken here
+ * must find the tasks in the snapshot already. `tasks` is `null` when the read keeps what the
+ * board shows (a transient failure during a quiet refresh).
+ */
+export function publishListRead(snapshot: ListSnapshot, tasks: TaskSummary[] | null, wake: () => void): void {
+  if (tasks) snapshot.tasks = tasks;
+  snapshot.listLoaded = true;
+  wake();
+}

@@ -2033,19 +2033,44 @@ impl<E: Env> Mapper<E> {
         let Some(tracked) = turn.tools.get(id) else {
             return params;
         };
+        let subject_is_command = params["subject"]["type"].as_str() == Some("command");
         let tool = &mut params["toolCall"];
         if tool.get("title").is_none()
             && let Some(title) = tracked.data.get("title").and_then(Value::as_str)
         {
             tool["title"] = json!(title);
         }
-        if tool.get("kind").is_none() && tracked.kind.as_deref() == Some("execute") {
-            tool["kind"] = json!("execute");
-        }
-        if tool.get("rawInput").is_none()
-            && let Some(raw) = tracked.data.get("rawInput")
+        if tool.get("kind").is_none()
+            && let Some(tracked_kind) = tracked.kind.as_deref()
+            && (!subject_is_command || tracked_kind == "execute")
         {
+            tool["kind"] = json!(tracked_kind);
+        }
+        let is_empty_obj = |v: &Value| v.as_object().is_some_and(Map::is_empty);
+        let missing_raw_input = tool.get("rawInput").is_none()
+            || (is_empty_obj(&tool["rawInput"])
+                && tracked
+                    .data
+                    .get("rawInput")
+                    .is_some_and(|raw| !raw.is_null() && !is_empty_obj(raw)));
+        if missing_raw_input && let Some(raw) = tracked.data.get("rawInput") {
             tool["rawInput"] = raw.clone();
+        }
+        if tool.get("locations").is_none()
+            && let Some(locations) = tracked
+                .data
+                .get("locations")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            tool["locations"] = locations.clone();
+        }
+        if tool.get("content").is_none()
+            && let Some(content) = tracked
+                .data
+                .get("content")
+                .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        {
+            tool["content"] = content.clone();
         }
         params
     }
@@ -2077,20 +2102,90 @@ impl<E: Env> Mapper<E> {
         let native_request_id = tool_call["toolCallId"].as_str().unwrap_or("").to_owned();
         // `parsePermissionRequest`.
         let parsed = tools::parse_tool_call(tool_call, Some("pending"));
-        let kind = tool_call["kind"]
+        let subject_is_command = params["subject"]["type"].as_str() == Some("command");
+        let kind = if subject_is_command {
+            Some("execute")
+        } else {
+            tool_call["kind"]
+                .as_str()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+        };
+        let subject_command = subject_is_command
+            .then(|| params["subject"]["command"].as_str())
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let sent_title = tool_call["title"]
             .as_str()
-            .map(str::trim)
-            .filter(|k| !k.is_empty());
-        let detail = parsed
+            .or_else(|| params["title"].as_str())
+            .filter(|s| !s.trim().is_empty());
+        let file_change_paths = if matches!(kind, Some("edit" | "delete" | "move")) {
+            tools::extract_permission_file_paths(tool_call)
+        } else {
+            Vec::new()
+        };
+        let read_paths = if kind == Some("read") {
+            tools::extract_permission_file_paths(tool_call)
+        } else {
+            Vec::new()
+        };
+        let read_detail = if read_paths.len() == 1
+            && sent_title.is_some_and(|t| tools::title_names_read_path(t, &read_paths[0]))
+        {
+            sent_title.map(str::to_owned)
+        } else if !read_paths.is_empty() {
+            Some(
+                read_paths
+                    .iter()
+                    .map(|p| format!("Read {p}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else {
+            None
+        };
+        let specific_presentation_title = parsed
             .as_ref()
-            .and_then(|t| {
-                t.command
-                    .clone()
-                    .or_else(|| t.title.clone())
-                    .or_else(|| t.detail.clone())
+            .and_then(|t| t.title.as_deref())
+            .filter(|pt| !tools::is_generic_tool_summary(pt))
+            .map(|pt| {
+                if Some(pt) == sent_title.map(str::trim) {
+                    sent_title.unwrap_or(pt).to_owned()
+                } else {
+                    pt.to_owned()
+                }
+            });
+        let detail = subject_command
+            .or_else(|| {
+                parsed.as_ref().and_then(|t| {
+                    t.command.as_ref().map(|cmd| {
+                        tools::extract_raw_command(
+                            &tool_call["rawInput"],
+                            sent_title,
+                            t.kind.as_deref(),
+                        )
+                        .unwrap_or_else(|| cmd.clone())
+                    })
+                })
             })
+            .or_else(|| (!file_change_paths.is_empty()).then(|| file_change_paths.join("\n")))
+            .or(read_detail)
+            .or(specific_presentation_title)
+            .or_else(|| sent_title.map(str::to_owned))
+            .or_else(|| parsed.as_ref().and_then(|t| t.detail.clone()))
+            .or_else(|| parsed.as_ref().and_then(|t| t.title.clone()))
             .or_else(|| params["sessionId"].as_str().map(|s| format!("Session {s}")));
-        let request_kind = tools::request_kind(kind);
+        let tracked = turn.tools.get(&native_request_id);
+        let presentation = self
+            .flavor
+            .approval_presentation
+            .and_then(|f| f(params, kind, tracked));
+        let request_kind = presentation
+            .as_ref()
+            .and_then(|p| p.request_kind)
+            .unwrap_or_else(|| tools::request_kind(kind));
+        let detail = presentation.and_then(|p| p.prompt).or(detail);
         let request_id = ids::runtime_request_id(
             self.driver(),
             &turn.provider_turn_id,
@@ -3726,7 +3821,39 @@ mod tests {
             "antigravity",
             "s",
         );
-        let input = make_turn(&mut mapper);
+        mapper.set_root_session("sess-1");
+        let thread = mapper.make_provider_thread("t1", "sess-1");
+        let input = TurnInput {
+            native_thread_has_turns: None,
+            restart_continuation_of_run_id: None,
+            app_context: vec![],
+            app_thread: conn_contract::from_json(json!({
+                "createdBy": "user", "creationSource": "web", "id": "t1", "projectId": "p1",
+                "title": "T", "providerInstanceId": "antigravity",
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-3"},
+                "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+                "worktreePath": null, "activeProviderThreadId": null,
+                "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": "t1"},
+                "forkedFrom": null, "createdAt": "x", "updatedAt": "x", "archivedAt": null,
+            }))
+            .unwrap(),
+            thread_id: "t1".into(),
+            run_id: "r1".into(),
+            run_ordinal: 1,
+            provider_turn_ordinal: 1,
+            attempt_id: "a1".into(),
+            root_node_id: "n1".into(),
+            provider_thread: conn_contract::from_json(thread).unwrap(),
+            message: conn_provider::TurnMessage::user("m1".into(), "start".into(), vec![]),
+            model_selection: conn_contract::from_json(
+                json!({"instanceId": "antigravity", "model": "gemini-3"}),
+            )
+            .unwrap(),
+            runtime_policy: conn_contract::from_json(
+                json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
+            )
+            .unwrap(),
+        };
         let _ = mapper.begin_turn(&input, "sess-1", "start");
         let cmd_update = mapper.session_update(&json!({
             "sessionId": "sess-1",
@@ -3873,5 +4000,145 @@ mod tests {
             };
             assert!(released_fails(&outs), "close: {close}");
         }
+    }
+
+    #[test]
+    fn permission_request_surfaces_commands_file_paths_and_antigravity_native_fields() {
+        let mut mapper = Mapper::new(
+            FixedEnv::default(),
+            &crate::antigravity::ANTIGRAVITY,
+            "antigravity",
+            "s",
+        );
+        mapper.set_root_session("sess-1");
+        let thread = mapper.make_provider_thread("t1", "sess-1");
+        let input = TurnInput {
+            native_thread_has_turns: None,
+            restart_continuation_of_run_id: None,
+            app_context: vec![],
+            app_thread: conn_contract::from_json(json!({
+                "createdBy": "user", "creationSource": "web", "id": "t1", "projectId": "p1",
+                "title": "T", "providerInstanceId": "antigravity",
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-3"},
+                "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+                "worktreePath": null, "activeProviderThreadId": null,
+                "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": "t1"},
+                "forkedFrom": null, "createdAt": "x", "updatedAt": "x", "archivedAt": null,
+            }))
+            .unwrap(),
+            thread_id: "t1".into(),
+            run_id: "r1".into(),
+            run_ordinal: 1,
+            provider_turn_ordinal: 1,
+            attempt_id: "a1".into(),
+            root_node_id: "n1".into(),
+            provider_thread: conn_contract::from_json(thread).unwrap(),
+            message: conn_provider::TurnMessage::user("m1".into(), "start".into(), vec![]),
+            model_selection: conn_contract::from_json(
+                json!({"instanceId": "antigravity", "model": "gemini-3"}),
+            )
+            .unwrap(),
+            runtime_policy: conn_contract::from_json(
+                json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
+            )
+            .unwrap(),
+        };
+        let _ = mapper.begin_turn(&input, "sess-1", "start");
+
+        let prompt_of = |outs: &[Out]| -> (String, String) {
+            outs.iter()
+                .find_map(|o| match o {
+                    Out::Event(e) => {
+                        let v = serde_json::to_value(e).unwrap();
+                        (v["type"] == "turn_item.updated"
+                            && v["turnItem"]["type"] == "approval_request")
+                            .then(|| {
+                                (
+                                    v["turnItem"]["requestKind"].as_str().unwrap().to_owned(),
+                                    v["turnItem"]["prompt"].as_str().unwrap().to_owned(),
+                                )
+                            })
+                    }
+                    _ => None,
+                })
+                .expect("approval_request turn_item")
+        };
+
+        // 1. ACP v2 subject.command wins over generic title and Antigravity rawInput.
+        let outs = mapper.permission_request(
+            RequestId::Number(1),
+            &json!({
+                "sessionId": "sess-1",
+                "subject": {"type": "command", "command": "git status --short"},
+                "toolCall": {
+                    "toolCallId": "tc-1",
+                    "kind": "execute",
+                    "title": "Ran command",
+                    "rawInput": {"CommandLine": "other"}
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}]
+            }),
+        );
+        assert_eq!(
+            prompt_of(&outs),
+            ("command".into(), "git status --short".into())
+        );
+
+        // 2. Edit permission names the file path instead of "Changed files".
+        let outs = mapper.permission_request(
+            RequestId::Number(2),
+            &json!({
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "tc-2",
+                    "kind": "edit",
+                    "title": "Changed files",
+                    "locations": [{"path": "src/app.ts"}]
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}]
+            }),
+        );
+        assert_eq!(
+            prompt_of(&outs),
+            ("file-change".into(), "src/app.ts".into())
+        );
+
+        // 3. Antigravity native CommandLine surfaces verbatim via approval_presentation.
+        let outs = mapper.permission_request(
+            RequestId::Number(3),
+            &json!({
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "tc-3",
+                    "kind": "execute",
+                    "title": "Ran command",
+                    "rawInput": {"CommandLine": "cargo test -p conn-provider-acp"}
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}]
+            }),
+        );
+        assert_eq!(
+            prompt_of(&outs),
+            ("command".into(), "cargo test -p conn-provider-acp".into())
+        );
+
+        // 4. Read permission formats "Read <path>" when title is generic.
+        let outs = mapper.permission_request(
+            RequestId::Number(4),
+            &json!({
+                "sessionId": "sess-1",
+                "toolCall": {
+                    "toolCallId": "tc-4",
+                    "kind": "read",
+                    "title": "Read file",
+                    "rawInput": {"AbsolutePath": "/repo/Cargo.toml"}
+                },
+                "options": [{"optionId": "allow", "kind": "allow_once"}]
+            }),
+        );
+        assert_eq!(
+            prompt_of(&outs),
+            ("file-read".into(), "Read /repo/Cargo.toml".into())
+        );
     }
 }

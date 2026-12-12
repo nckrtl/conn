@@ -1406,6 +1406,7 @@ mod tests {
             slug: "gpt".to_owned(),
             name: "GPT".to_owned(),
             short_name: None,
+            aliases: Vec::new(),
             sub_provider: None,
             is_default: false,
             is_legacy: false,

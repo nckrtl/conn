@@ -91,6 +91,28 @@ impl AntigravityProvider {
         }
     }
 
+    /// The model the picker advertises as the default (`aliases` contains `antigravity-default`),
+    /// falling back to the catalog's `defaultChatModel` before any snapshot has a default.
+    fn resolved_default_model(&self) -> Option<String> {
+        let from_observed = self
+            .observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .iter()
+            .find(|model| {
+                model["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|a| a == antigravity::DEFAULT_MODEL))
+            })
+            .and_then(|model| model["slug"].as_str())
+            .map(str::to_owned);
+        from_observed.or_else(|| {
+            antigravity::catalog(&self.config.model_manifest)
+                .and_then(|catalog| catalog.default_model)
+        })
+    }
+
     /// The agent process for a session in `cwd`: `agy acp` from the resolved executable, in
     /// the thread's own app-data slot (a disposable one without a thread), which it also
     /// returns.
@@ -158,7 +180,7 @@ impl AntigravityProvider {
                 let mut current = lock(&observed);
                 *current = match update {
                     session::CatalogUpdate::ConfigOptions(options) => {
-                        antigravity::config_options_updated(&current, options)
+                        antigravity::config_options_updated(&current, options, cwd.is_none())
                     }
                     session::CatalogUpdate::AvailableCommands(commands) => {
                         let now = conn_support::time::now_iso();
@@ -324,10 +346,7 @@ impl AntigravityProvider {
             profile: Some(self.dirs.profile.clone()),
             app_data: Some(slot.dir),
             skill_cli: None,
-            default_model: workspace
-                .then(|| antigravity::catalog(&self.config.model_manifest))
-                .flatten()
-                .and_then(|catalog| catalog.default_model),
+            default_model: workspace.then(|| self.resolved_default_model()).flatten(),
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
         };
@@ -834,8 +853,7 @@ impl Provider for AntigravityProvider {
                 antigravity: Some(crate::text_generation::Antigravity {
                     profile: self.dirs.profile.clone(),
                     auth_method: self.settings.auth_method.clone(),
-                    default_model: antigravity::catalog(&self.config.model_manifest)
-                        .and_then(|catalog| catalog.default_model),
+                    default_model: self.resolved_default_model(),
                 }),
             }
             .generate(request)

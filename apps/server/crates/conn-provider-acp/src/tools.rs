@@ -56,8 +56,20 @@ fn normalize_status(raw: &Value, fallback: Option<&str>) -> Option<String> {
 }
 
 fn normalize_command_value(value: &Value) -> Option<String> {
-    if let Some(text) = trimmed(value) {
-        return Some(text);
+    normalize_command_value_inner(value, false)
+}
+
+fn normalize_command_value_inner(value: &Value, preserve_edges: bool) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(if preserve_edges {
+                text.to_owned()
+            } else {
+                trimmed.to_owned()
+            });
+        }
+        return None;
     }
     let parts: Vec<String> = value.as_array()?.iter().filter_map(trimmed).collect();
     (!parts.is_empty()).then(|| parts.join(" "))
@@ -72,9 +84,15 @@ fn command_from_title(title: Option<&str>) -> Option<String> {
     (!inner.is_empty()).then(|| inner.to_owned())
 }
 
-fn extract_command(raw_input: &Value, title: Option<&str>, kind: Option<&str>) -> Option<String> {
+fn extract_command_inner(
+    raw_input: &Value,
+    title: Option<&str>,
+    kind: Option<&str>,
+    preserve_edges: bool,
+) -> Option<String> {
     if raw_input.is_object() {
-        if let Some(command) = normalize_command_value(&raw_input["command"]) {
+        if let Some(command) = normalize_command_value_inner(&raw_input["command"], preserve_edges)
+        {
             return Some(command);
         }
         let executable = raw_input["executable"]
@@ -92,6 +110,19 @@ fn extract_command(raw_input: &Value, title: Option<&str>, kind: Option<&str>) -
         return None;
     }
     command_from_title(title)
+}
+
+fn extract_command(raw_input: &Value, title: Option<&str>, kind: Option<&str>) -> Option<String> {
+    extract_command_inner(raw_input, title, kind, false)
+}
+
+/// `extractToolCallCommand(..., true)`: preserves verbatim string edges for approval cards.
+pub(crate) fn extract_raw_command(
+    raw_input: &Value,
+    title: Option<&str>,
+    kind: Option<&str>,
+) -> Option<String> {
+    extract_command_inner(raw_input, title, kind, true)
 }
 
 fn content_text(entry: &Value) -> Option<&str> {
@@ -532,6 +563,165 @@ pub(crate) fn request_kind(kind: Option<&str>) -> &'static str {
         Some("edit" | "delete" | "move") => "file-change",
         _ => "command",
     }
+}
+
+const PERMISSION_RAW_INPUT_PATH_KEYS: [&str; 8] = [
+    "path",
+    "filePath",
+    "file_path",
+    "relativePath",
+    "filename",
+    "fileName",
+    "newPath",
+    "oldPath",
+];
+
+const GENERIC_TOOL_SUMMARIES: [&str; 5] = [
+    "Ran command",
+    "Changed files",
+    "Read file",
+    "Searched files",
+    TOOL_FALLBACK_SUMMARY,
+];
+
+pub(crate) fn is_generic_tool_summary(title: &str) -> bool {
+    GENERIC_TOOL_SUMMARIES.contains(&title)
+}
+
+fn dedup_permission_path_key(path: &str) -> &str {
+    path.strip_prefix("file://").unwrap_or(path)
+}
+
+fn file_path_from_tool_value(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_owned())
+}
+
+fn is_generic_read_title(title: &str) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    normalized == "read file" || normalized == "read files"
+}
+
+pub(crate) fn title_names_read_path(title: &str, path: &str) -> bool {
+    if is_generic_read_title(title) {
+        return false;
+    }
+    let key = dedup_permission_path_key(path);
+    if key.is_empty() || path != path.trim() || key != key.trim() {
+        return false;
+    }
+    let mut from_index = 0;
+    while let Some(offset) = title.get(from_index..).and_then(|s| s.find(key)) {
+        let index = from_index + offset;
+        let before = title[..index].chars().next_back();
+        let mut after_chars = title[index + key.len()..].chars();
+        let after = after_chars.next();
+        let next_after = after_chars.next();
+        let before_ok =
+            before.is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | '['));
+        let after_ok = after.is_none_or(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | ')' | ']' | ':' | ',' | ';' | '?' | '!'
+                )
+                || (c == '.'
+                    && next_after.is_none_or(|n| {
+                        n.is_whitespace() || matches!(n, '"' | '\'' | '`' | ')' | ']')
+                    }))
+        });
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = title[index..].chars().next().map_or(1, char::len_utf8);
+        from_index = index + step;
+    }
+    false
+}
+
+/// Every file path named by a permission request's tool call (move pairs, locations, diff content,
+/// and standard rawInput keys), deduplicated in display order while preserving exact string edges.
+pub(crate) fn extract_permission_file_paths(tool_call: &Value) -> Vec<String> {
+    fn add_path(entries: &mut Vec<String>, seen: &mut Vec<String>, value: &Value) {
+        let Some(path) = file_path_from_tool_value(value) else {
+            return;
+        };
+        let key = dedup_permission_path_key(&path).to_owned();
+        if seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
+        entries.push(path);
+    }
+    fn add_move(
+        entries: &mut Vec<String>,
+        seen: &mut Vec<String>,
+        old_value: &Value,
+        new_value: &Value,
+    ) {
+        let (Some(old_path), Some(new_path)) = (
+            file_path_from_tool_value(old_value),
+            file_path_from_tool_value(new_value),
+        ) else {
+            return;
+        };
+        let old_key = dedup_permission_path_key(&old_path).to_owned();
+        let new_key = dedup_permission_path_key(&new_path).to_owned();
+        if seen.contains(&old_key) || seen.contains(&new_key) {
+            return;
+        }
+        seen.push(old_key);
+        seen.push(new_key);
+        entries.push(format!("{old_path} -> {new_path}"));
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for entry in tool_call["content"].as_array().into_iter().flatten() {
+        if entry["type"] != "diff" {
+            continue;
+        }
+        for change in entry["changes"].as_array().into_iter().flatten() {
+            if change["operation"] == "move" {
+                add_move(&mut entries, &mut seen, &change["oldPath"], &change["path"]);
+            }
+        }
+    }
+    if tool_call["kind"].as_str() == Some("move") && tool_call["rawInput"].is_object() {
+        add_move(
+            &mut entries,
+            &mut seen,
+            &tool_call["rawInput"]["oldPath"],
+            &tool_call["rawInput"]["newPath"],
+        );
+    }
+    for location in tool_call["locations"].as_array().into_iter().flatten() {
+        add_path(&mut entries, &mut seen, &location["path"]);
+    }
+    for entry in tool_call["content"].as_array().into_iter().flatten() {
+        if entry["type"] != "diff" {
+            continue;
+        }
+        if let Some(changes) = entry["changes"].as_array() {
+            for change in changes {
+                if change["operation"] == "move" {
+                    add_path(&mut entries, &mut seen, &change["oldPath"]);
+                }
+                add_path(&mut entries, &mut seen, &change["path"]);
+            }
+        } else {
+            add_path(&mut entries, &mut seen, &entry["path"]);
+        }
+    }
+    if let Some(raw_input) = tool_call["rawInput"].as_object() {
+        for key in PERMISSION_RAW_INPUT_PATH_KEYS {
+            if let Some(value) = raw_input.get(key) {
+                add_path(&mut entries, &mut seen, value);
+            }
+        }
+    }
+    entries
 }
 
 // ---- presentation (toolActivity.ts) -----------------------------------------------------
@@ -1140,5 +1330,53 @@ mod search_label_tests {
             Some("Searched in src")
         );
         assert_eq!(label(json!({"other": 1})), None);
+    }
+}
+
+#[cfg(test)]
+mod permission_presentation_tests {
+    use super::{extract_permission_file_paths, is_generic_tool_summary, title_names_read_path};
+    use serde_json::json;
+
+    #[test]
+    fn extracts_move_pairs_locations_diffs_and_raw_input_paths_deduplicated() {
+        let moved = json!({
+            "kind": "move",
+            "rawInput": {"oldPath": "src/old.rs", "newPath": "src/new.rs"},
+            "locations": [{"path": "file://src/new.rs"}, {"path": "src/other.rs"}]
+        });
+        assert_eq!(
+            extract_permission_file_paths(&moved),
+            vec!["src/old.rs -> src/new.rs", "src/other.rs"]
+        );
+
+        let diff_changes = json!({
+            "kind": "edit",
+            "content": [{
+                "type": "diff",
+                "changes": [
+                    {"operation": "move", "oldPath": "a.txt", "path": "b.txt"},
+                    {"operation": "modify", "path": "c.txt"}
+                ]
+            }],
+            "rawInput": {"filePath": "c.txt", "relativePath": "d.txt"}
+        });
+        assert_eq!(
+            extract_permission_file_paths(&diff_changes),
+            vec!["a.txt -> b.txt", "c.txt", "d.txt"]
+        );
+    }
+
+    #[test]
+    fn filters_generic_summaries_and_matches_read_titles() {
+        assert!(is_generic_tool_summary("Changed files"));
+        assert!(is_generic_tool_summary("Read file"));
+        assert!(is_generic_tool_summary("Ran command"));
+        assert!(is_generic_tool_summary("Searched files"));
+        assert!(!is_generic_tool_summary("Write src/app.ts"));
+
+        assert!(title_names_read_path("Read notes.md", "notes.md"));
+        assert!(!title_names_read_path("Read file", "file"));
+        assert!(!title_names_read_path("Read File", "File"));
     }
 }

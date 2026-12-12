@@ -377,6 +377,52 @@ impl LocalServers {
         self.probe_web(listeners, configured).await
     }
 
+    /// Whether `thread_id` owns a listening local server started by an agent (not a terminal),
+    /// matching `PortDiscovery.hasAgentServerForThreads` (T3 #50037).
+    pub async fn has_agent_server_for_thread(&self, thread_id: &str) -> bool {
+        if thread_id.is_empty() || !self.0.discovery || cfg!(windows) {
+            return false;
+        }
+        let _guard = self.0.scan.lock().await;
+        let shells = (self.0.terminals)();
+        let table = if shells.is_empty() {
+            BTreeMap::new()
+        } else {
+            process_table().await.unwrap_or_default()
+        };
+        let mut terminal_owners: HashMap<i64, Owner> = HashMap::new();
+        for (thread, terminal, shell) in shells {
+            for pid in descendants(&table, shell) {
+                terminal_owners.insert(
+                    pid,
+                    Owner {
+                        terminal: Some((thread.clone(), terminal.clone())),
+                        agent: None,
+                    },
+                );
+            }
+        }
+        let listeners = if cfg!(target_os = "linux") {
+            match self.proc_listeners(&terminal_owners).await {
+                Some(listeners) => Some(listeners),
+                None => self.lsof_listeners(&terminal_owners).await,
+            }
+        } else {
+            self.lsof_listeners(&terminal_owners).await
+        };
+        let listeners = match listeners {
+            Some(listeners) => listeners,
+            None if lock(&self.0.caches).lsof_missing && cfg!(target_os = "linux") => self
+                .proc_listeners(&terminal_owners)
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        listeners
+            .iter()
+            .any(|s| s.owner.terminal.is_none() && s.owner.agent.as_deref() == Some(thread_id))
+    }
+
     async fn lsof_listeners(&self, terminal_owners: &HashMap<i64, Owner>) -> Option<Vec<Server>> {
         if lock(&self.0.caches).lsof_missing {
             return None;

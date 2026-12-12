@@ -180,6 +180,13 @@ pub trait EngineHost: Send + Sync {
     /// may be free now.
     fn session_released(&self) {}
 
+    /// Whether `thread_id` owns a listening local server started by an agent (not a terminal),
+    /// so the idle session reaper spares the process (`PortDiscovery.hasAgentServerForThreads`,
+    /// T3 #50037).
+    fn has_listening_agent_server(&self, _thread_id: &str) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(false))
+    }
+
     /// The host handle a new provider session gets for its agent's file and terminal
     /// callbacks (`ProviderHost`). `None`: the server offers none (today's server).
     fn provider_host(&self, _session: AgentSession) -> Option<conn_provider::HostHandle> {

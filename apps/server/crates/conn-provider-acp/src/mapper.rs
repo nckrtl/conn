@@ -2612,7 +2612,8 @@ impl<E: Env> Mapper<E> {
         let settled = if interrupted { "interrupted" } else { status };
         if settled == "completed" {
             self.terminalize_open_tools("completed", &mut out);
-        } else if settled == "interrupted" {
+        } else if settled == "interrupted" || settled == "cancelled" {
+            // Nothing owns a cancelled turn's open tools afterwards, not even the agent's exit.
             self.terminalize_open_tools("interrupted", &mut out);
         }
         // Unclaimed results must not reach the next turn, nor calls that end after this one.
@@ -2751,11 +2752,11 @@ impl<E: Env> Mapper<E> {
             turn.bg.native_reply_pending = false;
             turn.bg.steer_in_flight = false;
         }
-        self.fail_released_tools(&mut out);
+        self.end_released_tools("failed", &mut out);
+        self.terminalize_carryover_subagents("failed", &mut out);
         self.bg.clear_exit_state();
         self.cancel_pending(&mut out);
         if self.turn.is_none() {
-            self.carryover = None;
             return out;
         }
         if !self.turn_interrupted() {
@@ -2763,7 +2764,17 @@ impl<E: Env> Mapper<E> {
         }
         let failure = (self.flavor.prompt_failure)(detail, None);
         out.extend(self.finalize("failed", Some(failure)));
-        self.carryover = None;
+        out
+    }
+
+    /// Settled-turn Stop: end any released tools and carryover subagents as `"interrupted"`
+    /// and clear pending background state (T3 #49409).
+    pub(crate) fn stop_background_work(&mut self) -> Vec<Out> {
+        let mut out = Vec::new();
+        self.end_released_tools("interrupted", &mut out);
+        self.terminalize_carryover_subagents("interrupted", &mut out);
+        self.bg.clear_exit_state();
+        self.cancel_pending(&mut out);
         out
     }
 

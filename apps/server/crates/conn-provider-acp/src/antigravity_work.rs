@@ -77,6 +77,69 @@ pub(crate) fn last_step(profile: &Path, session: &str) -> Option<i64> {
         .ok()
 }
 
+const PLANNER_RESPONSE_STEP_TYPE: i64 = 15;
+const DONE_STEP_STATUS: i64 = 3;
+
+fn planner_step_has_tool_calls(bytes: &[u8]) -> Option<bool> {
+    Some(!parts(part(bytes, 20)?, 7)?.is_empty())
+}
+
+/// Whether the last step after `after` is a DONE `PLANNER_RESPONSE` with no tool calls.
+/// A DONE planner step with tool calls still expects tool execution, not turn completion.
+pub(crate) fn planner_final(profile: &Path, session: &str, after: i64) -> bool {
+    let Some(db) = database(profile, session) else {
+        return false;
+    };
+    let mut columns = HashSet::new();
+    if let Ok(mut stmt) = db.prepare("SELECT name FROM pragma_table_info('steps')")
+        && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+    {
+        for name in rows.flatten() {
+            columns.insert(name);
+        }
+    }
+    let has_status = columns.contains("status");
+    let has_format = columns.contains("step_format");
+    let sql = format!(
+        "SELECT idx, step_type, {}, {} FROM steps WHERE idx > ?1 ORDER BY idx DESC LIMIT 1",
+        if has_status { "status" } else { "NULL" },
+        if has_format { "step_format" } else { "NULL" },
+    );
+    let Ok(Some((idx, kind, status, format))) = db
+        .query_row(&sql, [after], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
+        })
+        .optional()
+    else {
+        return false;
+    };
+    if kind != PLANNER_RESPONSE_STEP_TYPE || status != Some(DONE_STEP_STATUS) {
+        return false;
+    }
+    if !has_format {
+        return true;
+    }
+    if format != Some(0) {
+        return false;
+    }
+    let Ok(Some(payload)) = db
+        .query_row(
+            "SELECT step_payload FROM steps WHERE idx = ?1 AND length(step_payload) <= ?2",
+            [idx, STEP_BYTES],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+    else {
+        return false;
+    };
+    planner_step_has_tool_calls(&payload) == Some(false)
+}
+
 /// A turn that created the file after dispatch also owns its first step.
 pub(crate) fn terminal_error(
     profile: &Path,
@@ -873,9 +936,20 @@ fn stopped_by_notice(
         && step_after_inbox["status"] == last_step["status"]
 }
 
+pub(crate) fn has_running_detached_children(profile: &Path, root: &str) -> bool {
+    !scan_active_children(profile, root, None).is_empty()
+}
+
 pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    scan_active_children(profile, root, Some(ids))
+}
+
+fn scan_active_children(profile: &Path, root: &str, ids: Option<&[String]>) -> Vec<String> {
     let inspect = || {
-        if !native_id(root) || ids.is_empty() {
+        if !native_id(root) {
             return None;
         }
         let mut budget = SCAN_BYTES as u64;
@@ -945,6 +1019,10 @@ pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec
                     }
                 }
             }
+            let Some(ids) = ids else {
+                matches.insert(child.to_owned());
+                continue;
+            };
             let direct = format!("swarm:{child}");
             if ids.contains(&direct) {
                 matches.insert(direct);

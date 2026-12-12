@@ -3781,6 +3781,11 @@ impl Inner {
             .map(|(id, live)| (id.clone(), Arc::downgrade(live)))
             .collect();
         for (thread_id, observed) in idle_threads {
+            if let Some(host) = &self.host
+                && host.has_listening_agent_server(&thread_id).await
+            {
+                continue;
+            }
             let live = {
                 let mut sessions = lock(&self.live);
                 if sessions.get(&thread_id).is_some_and(|live| {
@@ -3797,14 +3802,32 @@ impl Inner {
                 self.release(&thread_id, live, self.now_ms()).await;
             }
         }
-        let idle_detached: Vec<(String, Arc<LiveThread>)> = lock(&self.detached)
-            .extract_if(.., |(_, live)| {
-                live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold)
-            })
+        let idle_detached_candidates: Vec<_> = lock(&self.detached)
+            .iter()
+            .filter(|(_, live)| live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold))
+            .map(|(id, live)| (id.clone(), Arc::downgrade(live)))
             .collect();
-        for (thread_id, live) in idle_detached {
-            let released_at = self.now_ms();
-            self.release(&thread_id, live, released_at).await;
+        for (thread_id, observed) in idle_detached_candidates {
+            if let Some(host) = &self.host
+                && host.has_listening_agent_server(&thread_id).await
+            {
+                continue;
+            }
+            let live = {
+                let mut detached = lock(&self.detached);
+                detached
+                    .iter()
+                    .position(|(id, live)| {
+                        id == &thread_id
+                            && observed.ptr_eq(&Arc::downgrade(live))
+                            && live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold)
+                    })
+                    .map(|pos| detached.remove(pos).1)
+            };
+            if let Some(live) = live {
+                let released_at = self.now_ms();
+                self.release(&thread_id, live, released_at).await;
+            }
         }
     }
 

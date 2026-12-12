@@ -42,6 +42,9 @@ const KILL_REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 /// evidence. State changes wake it sooner; this only bounds a missed wake.
 const INITIAL_PROMPT_RECHECK: Duration = Duration::from_secs(1);
 /// Bound uncertain steer delivery independently of prompt progress and deferred settlement.
+/// An agent shutting down can answer its prompt `cancelled` just before its process exits.
+const ACP_UNREQUESTED_CANCEL_EXIT_GRACE: Duration = Duration::from_secs(3);
+
 /// Match the prompt inactivity limit; expiry kills the runtime before fallback can deliver.
 const STEER_ACK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long a steer that agy keeps answering "Agent is already processing" is retried before
@@ -306,6 +309,11 @@ struct State<E: Env> {
     resumed_outcome: bool,
     last_progress: tokio::time::Instant,
     prompt_watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// Tracks a session reopened via `session/resume` until its first non-continuation prompt.
+    resumed_session_awaiting_first_prompt: Option<String>,
+    /// Monotonic generation for the Antigravity post-`usage_update` unsettled-reply verifier.
+    unsettled_reply_verify_generation: u64,
+    unsettled_reply_verify: Option<tokio::task::JoinHandle<()>>,
     commands: Option<Vec<String>>,
     previous_mode: Option<String>,
     instruction_state: Option<InstructionState>,
@@ -405,8 +413,17 @@ impl<E: Env> State<E> {
     }
 
     fn clear_prompt_settlement(&mut self) {
+        self.cancel_unsettled_reply_verify();
         if let Some(changed) = self.prompt_settling.take() {
             changed.notify_waiters();
+        }
+    }
+
+    fn cancel_unsettled_reply_verify(&mut self) {
+        self.unsettled_reply_verify_generation =
+            self.unsettled_reply_verify_generation.wrapping_add(1);
+        if let Some(handle) = self.unsettled_reply_verify.take() {
+            handle.abort();
         }
     }
 
@@ -1247,12 +1264,55 @@ impl AcpSession {
             inner
                 .configure_mode(&connection, &to_json(&input.runtime_policy))
                 .await?;
-            inner
+            // An activation reply can lack a usable model list. After a failed configure, the
+            // next send activates again instead of reusing that list.
+            if let Err(err) = inner
                 .configure(&connection, &model, effort.as_deref(), &options)
-                .await?;
+                .await
+            {
+                inner.state.lock().await.session_id = None;
+                return Err(err);
+            }
         }
         inner.check_abandoned(run_id)?;
         inner.await_profile_mcp_servers(run_id).await?;
+        // agy auto-resumes interrupted sessions during startup before `session/resume` attaches
+        // Conn MCP; cancelling before the restart continuation keeps MCP tools bound.
+        if inner.config.flavor.driver == crate::antigravity::DRIVER {
+            let cancel_target = {
+                let mut state = inner.state.lock().await;
+                let current = state.session_id.clone();
+                let freshly_resumed =
+                    current.is_some() && state.resumed_session_awaiting_first_prompt == current;
+                if freshly_resumed {
+                    state.resumed_session_awaiting_first_prompt = None;
+                }
+                if freshly_resumed && input.restart_continuation_of_run_id.is_some() {
+                    current.zip(state.runtime.as_ref().map(|r| r.connection.clone()))
+                } else {
+                    None
+                }
+            };
+            if let Some((session_id, connection)) = cancel_target {
+                let has_detached = if let Some(profile) = inner.config.app_data.clone() {
+                    let sid = session_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::antigravity_work::has_running_detached_children(&profile, &sid)
+                    })
+                    .await
+                    .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !has_detached {
+                    let mut params = obj().with("sessionId", session_id);
+                    if let Some(meta) = inner.config.flavor.cancel_meta {
+                        params = params.with("_meta", meta());
+                    }
+                    let _ = connection.notify_flushed("session/cancel", params).await;
+                }
+            }
+        }
         let step_boundary = if let Some(path) = inner.config.app_data.clone() {
             let session = inner
                 .state
@@ -1540,6 +1600,9 @@ impl AcpSession {
                 resumed_outcome: false,
                 last_progress: tokio::time::Instant::now(),
                 prompt_watchdog: None,
+                resumed_session_awaiting_first_prompt: None,
+                unsettled_reply_verify_generation: 0,
+                unsettled_reply_verify: None,
                 commands: None,
                 previous_mode: None,
                 prompt_request: None,
@@ -1942,8 +2005,13 @@ impl Inner {
         step(conn_provider::CheckStep::Verifying);
         let model = self.config.model.clone();
         let effort = self.config.effort.clone();
-        self.configure(connection, &model, effort.as_deref(), &[])
-            .await?;
+        if let Err(err) = self
+            .configure(connection, &model, effort.as_deref(), &[])
+            .await
+        {
+            self.state.lock().await.session_id = None;
+            return Err(err.into());
+        }
         // T3's start commits only when no termination was recorded (Antigravity's sign-in
         // URL right behind the last reply).
         if let Some(failure) = connection.failure() {
@@ -2205,6 +2273,8 @@ impl Inner {
             state.snapshot_needs_load = !completed_load;
         }
         state.session_id = Some(session_id.to_owned());
+        state.resumed_session_awaiting_first_prompt =
+            (method == "session/resume").then(|| session_id.to_owned());
         state.mapper.set_root_session(session_id);
         state.mapper.model_window = grok_window(&setup, initialize, &self.config.model);
         state.setup = setup;
@@ -2215,6 +2285,135 @@ impl Inner {
         drop(state);
         self.drain_events(false).await;
         Ok(uncached)
+    }
+
+    /// Opens a fresh `session/new` on the existing live `Connection` without killing the child
+    /// process (keeping any dev servers the agent started alive). Falls back to restarting the
+    /// runtime only when `restart_required` is set, no runtime is live, or the runtime belongs to
+    /// another thread.
+    async fn start_fresh_session(self: &Arc<Self>, thread_id: &str) -> ProviderResult<String> {
+        let live = {
+            let state = self.state.lock().await;
+            if state.closed {
+                return Err(ProviderError::SessionStopped);
+            }
+            if state.mapper.has_turn() {
+                return Err(protocol_error(
+                    "Cannot start a fresh ACP session while a turn is active",
+                ));
+            }
+            let same_thread = state
+                .app_thread
+                .as_deref()
+                .is_none_or(|current| current == thread_id);
+            if !state.restart_required
+                && same_thread
+                && let Some(runtime) = &state.runtime
+            {
+                Some((
+                    runtime.connection.clone(),
+                    state.initialize.clone(),
+                    state.generation,
+                ))
+            } else {
+                None
+            }
+        };
+        let Some((connection, initialize, generation)) = live else {
+            self.restart_runtime().await?;
+            let mut state = self.state.lock().await;
+            if state.closed {
+                return Err(ProviderError::SessionStopped);
+            }
+            let Some(runtime) = &state.runtime else {
+                return Err(ProviderError::SessionStopped);
+            };
+            let connection = runtime.connection.clone();
+            let initialize = state.initialize.clone();
+            let generation = state.generation;
+            state.app_thread = Some(thread_id.to_owned());
+            drop(state);
+            return self
+                .create_session_on_connection(&connection, &initialize, generation, thread_id)
+                .await;
+        };
+        self.create_session_on_connection(&connection, &initialize, generation, thread_id)
+            .await
+    }
+
+    async fn create_session_on_connection(
+        self: &Arc<Self>,
+        connection: &Connection,
+        initialize: &Value,
+        generation: u64,
+        thread_id: &str,
+    ) -> ProviderResult<String> {
+        let params = self.session_setup_params(initialize, None);
+        let setup = connection
+            .call("session/new", params)
+            .await
+            .map_err(|e| match e {
+                CallError::Closed => ProviderError::SessionStopped,
+                other => failed(self.config.flavor, "session/new", &other),
+            })?;
+        let Some(session_id) = setup["sessionId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return Err(protocol_error("ACP session/new did not return a sessionId"));
+        };
+        let cancelled_requests = {
+            let mut state = self.state.lock().await;
+            if state.closed || state.generation != generation {
+                return Err(ProviderError::SessionStopped);
+            }
+            state.session_id = Some(session_id.clone());
+            state.resumed_session_awaiting_first_prompt = None;
+            state.mapper.set_root_session(&session_id);
+            state.mapper.model_window = grok_window(&setup, &state.initialize, &self.config.model);
+            state.setup = setup;
+            state.active_model = None;
+            state.instruction_state = None;
+            state.delivered_notes = None;
+            state.delivered_context.clear();
+            state.commands = None;
+            state.previous_mode = None;
+            state.snapshot = Default::default();
+            state.snapshot_needs_load = false;
+            state.app_thread = Some(thread_id.to_owned());
+            std::mem::take(&mut state.detached_requests)
+        };
+        for (id, _) in cancelled_requests {
+            connection
+                .reply(&id, json!({"outcome": {"outcome": "cancelled"}}).into())
+                .await;
+        }
+        self.drain_events(false).await;
+        Ok(session_id)
+    }
+
+    async fn restart_runtime(self: &Arc<Self>) -> ProviderResult<()> {
+        self.end_runtime().await;
+        let connection = self.start_runtime().await?;
+        let initialize = match self.initialize(&connection).await {
+            Ok(init) => init,
+            Err(e) => {
+                self.end_runtime().await;
+                return Err(e);
+            }
+        };
+        let mut state = self.state.lock().await;
+        if state.closed {
+            drop(state);
+            self.end_runtime().await;
+            return Err(ProviderError::SessionStopped);
+        }
+        state.snapshot_enabled = supports_snapshots(&initialize);
+        state.initialize = initialize;
+        state.restart_required = false;
+        state.active_model = None;
+        Ok(())
     }
 
     /// Ends the current runtime as a close does, and keeps the session: a failed restart
@@ -3266,6 +3465,102 @@ impl Inner {
         }));
     }
 
+    /// After `usage_update` closes an Antigravity reply while `session/prompt` stays silent,
+    /// verify the native trajectory after 10 seconds and complete + recycle the runtime if the
+    /// final planner step is DONE with no tool calls and no pending reply.
+    fn arm_unsettled_reply_verify(self: &Arc<Self>, state: &mut State<DynEnv>) {
+        state.cancel_unsettled_reply_verify();
+        if self.config.flavor.driver != crate::antigravity::DRIVER
+            || state.active_prompt.is_none()
+            || state.prompt_request.is_none()
+            || state.mapper.turn_interrupted()
+            || state.mapper.waiting_for_input_or_tool()
+            || state.mapper.pending_background_work()
+            || !state.queued_steers.is_empty()
+            || state.pending_steer.is_some()
+        {
+            return;
+        }
+        let Some(profile) = self.config.app_data.clone() else {
+            return;
+        };
+        let Some(session) = state.session_id.clone() else {
+            return;
+        };
+        let generation = state.generation;
+        let verify_generation = state.unsettled_reply_verify_generation;
+        let prompt_request = state.prompt_request;
+        let after = state.step_boundary;
+        let weak = Arc::downgrade(self);
+        state.unsettled_reply_verify = Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let Some(inner) = weak.upgrade() else { return };
+            {
+                let state = inner.state.lock().await;
+                if state.generation != generation
+                    || state.unsettled_reply_verify_generation != verify_generation
+                    || state.prompt_request != prompt_request
+                    || state.active_prompt.is_none()
+                    || state.mapper.turn_interrupted()
+                    || state.mapper.waiting_for_input_or_tool()
+                    || state.mapper.pending_background_work()
+                    || !state.queued_steers.is_empty()
+                    || state.pending_steer.is_some()
+                {
+                    return;
+                }
+            }
+            let (is_final, pending) = tokio::task::spawn_blocking(move || {
+                let is_final = crate::antigravity_work::planner_final(&profile, &session, after);
+                let pending =
+                    is_final && crate::antigravity_work::pending_reply(&profile, &session);
+                (is_final, pending)
+            })
+            .await
+            .unwrap_or((false, true));
+            if !is_final || pending {
+                return;
+            }
+            let stopper = {
+                let mut state = inner.state.lock().await;
+                if state.generation != generation
+                    || state.unsettled_reply_verify_generation != verify_generation
+                    || state.prompt_request != prompt_request
+                    || state.active_prompt.is_none()
+                    || state.mapper.turn_interrupted()
+                    || state.mapper.waiting_for_input_or_tool()
+                    || state.mapper.pending_background_work()
+                    || !state.queued_steers.is_empty()
+                    || state.pending_steer.is_some()
+                {
+                    return;
+                }
+                state.active_prompt = None;
+                state.prompt_request = None;
+                state.retry_prompt = None;
+                state.abort_pending_superseded_settle();
+                state.deliveries.clear();
+                state.superseded_requests.clear();
+                state.incomplete_turn_usage = false;
+                state.initial_prompt.clear();
+                let outs = state.mapper.finalize("completed", None);
+                let _ = inner.queue_outs(&mut state, outs, true);
+                state.restart_required = true;
+                if let Some(watchdog) = state.prompt_watchdog.take() {
+                    watchdog.abort();
+                }
+                state.unsettled_reply_verify = None;
+                state.clear_prompt_settlement();
+                state.generation += 1;
+                state.runtime.take().map(|runtime| runtime.stopper)
+            };
+            if let Some(stopper) = stopper {
+                stopper.stop(StopKind::Terminate).await;
+            }
+            inner.drain_events(false).await;
+        }));
+    }
+
     async fn reconcile_children(self: &Arc<Self>, generation: u64) {
         if self.config.flavor.driver != "antigravity" {
             return;
@@ -3520,6 +3815,39 @@ impl Inner {
         teardown: bool,
     ) {
         if state.generation != generation {
+            return;
+        }
+        if !teardown
+            && matches!(&outcome, PromptOutcome::Stopped(r) if r == "cancelled")
+            && !state.mapper.turn_interrupted()
+            && let Some(turn_id) = state.mapper.current_provider_turn_id().map(str::to_owned)
+        {
+            if !pre_terminal_outs.is_empty() {
+                let _ = self.queue_outs(state, pre_terminal_outs, self.can_flush_interrupt_outs());
+            }
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                tokio::time::sleep(ACP_UNREQUESTED_CANCEL_EXIT_GRACE).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let should_drain = {
+                    let mut state = inner.state.lock().await;
+                    if state.generation != generation
+                        || state.closed
+                        || state.mapper.current_provider_turn_id() != Some(&turn_id)
+                    {
+                        false
+                    } else {
+                        let outs = state
+                            .mapper
+                            .prompt_settled(PromptOutcome::Stopped("cancelled".into()));
+                        let _ = inner.queue_outs(&mut state, outs, true);
+                        true
+                    }
+                };
+                if should_drain {
+                    inner.drain_events(false).await;
+                }
+            });
             return;
         }
         let incomplete_usage = state.incomplete_turn_usage || !state.superseded_requests.is_empty();
@@ -4094,7 +4422,7 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
 /// `clientFileSystem.readTextFile`: a file under the turn's workspace or the attachments
 /// folder, read off the runtime thread.
 async fn handle_read_text_file(inner: &Arc<Inner>, generation: u64, id: RequestId, params: Value) {
-    let (connection, cwd) = {
+    let (connection, cwd, extra_roots) = {
         let state = inner.state.lock().await;
         if state.generation != generation {
             return;
@@ -4106,11 +4434,20 @@ async fn handle_read_text_file(inner: &Arc<Inner>, generation: u64, id: RequestI
             .as_str()
             .filter(|s| !s.is_empty())
             .map_or_else(|| inner.config.cwd.clone(), str::to_owned);
-        (runtime.connection.clone(), cwd)
+        let extra_roots: Vec<std::path::PathBuf> = state.policy["workspace"]["extraRoots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        (runtime.connection.clone(), cwd, extra_roots)
     };
     use conn_provider::{ProviderHost, ReadTextFile};
     let cwd_path = std::path::PathBuf::from(&cwd);
     let mut roots = vec![cwd_path.clone()];
+    roots.extend(extra_roots);
     roots.extend(inner.config.attachments_dir.clone());
     let request = ReadTextFile {
         path: params["path"].as_str().unwrap_or("").into(),
@@ -4361,6 +4698,28 @@ async fn handle_notification(inner: &Arc<Inner>, generation: u64, method: &str, 
             return;
         }
         inner.root_update(&mut state, params);
+        if inner.config.flavor.driver == crate::antigravity::DRIVER {
+            match params["update"]["sessionUpdate"].as_str() {
+                Some("usage_update") => {
+                    if state.active_prompt.is_some() && state.prompt_request.is_some() {
+                        inner.arm_unsettled_reply_verify(&mut state);
+                    }
+                }
+                Some(
+                    "agent_message_chunk"
+                    | "agent_thought_chunk"
+                    | "agent_message"
+                    | "agent_thought"
+                    | "tool_call"
+                    | "tool_call_update"
+                    | "plan"
+                    | "plan_update",
+                ) => {
+                    state.cancel_unsettled_reply_verify();
+                }
+                _ => {}
+            }
+        }
         drop(state);
         inner.drain_events(false).await;
         return;
@@ -4639,6 +4998,38 @@ impl Session for AcpSession {
                 .mapper
                 .make_provider_thread(input.thread_id.as_str(), &session_id);
             from_json(thread).map_err(|e| protocol_error(format!("provider thread: {e}")))
+        })
+    }
+
+    fn rollback_thread(
+        &self,
+        input: conn_provider::RollbackThreadInput,
+    ) -> BoxFuture<'_, ProviderResult<conn_provider::ThreadSnapshot>> {
+        Box::pin(async move {
+            let _transition = self.inner.activation.lock().await;
+            let app_thread_id = input
+                .provider_thread
+                .app_thread_id
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned();
+            let session_id = match self.inner.start_fresh_session(&app_thread_id).await {
+                Ok(id) => id,
+                Err(_) => self.inner.start_fresh_session(&app_thread_id).await?,
+            };
+            let mut state = self.inner.state.lock().await;
+            let thread = state
+                .mapper
+                .make_provider_thread(&app_thread_id, &session_id);
+            let provider_thread: ProviderThread =
+                from_json(thread).map_err(|e| protocol_error(format!("provider thread: {e}")))?;
+            Ok(conn_provider::ThreadSnapshot {
+                provider_thread,
+                provider_turns: Vec::new(),
+                messages: Vec::new(),
+                reasoning_message_ids: Vec::new(),
+                runtime_requests: Vec::new(),
+            })
         })
     }
 
@@ -5164,7 +5555,8 @@ impl Session for AcpSession {
             state.clear_prompt_settlement();
             state.generation += 1;
             state.restart_required = true;
-            state.mapper.interrupt();
+            let outs = state.mapper.stop_background_work();
+            let _ = inner.queue_outs(&mut state, outs, true);
             inner
                 .pending_background
                 .store(false, std::sync::atomic::Ordering::Release);
@@ -5172,6 +5564,7 @@ impl Session for AcpSession {
             if let Some(runtime) = runtime {
                 runtime.stopper.stop(StopKind::Terminate).await;
             }
+            inner.drain_events(false).await;
             Ok(())
         })
     }
@@ -6677,6 +7070,9 @@ mod drain_tests {
                 resumed_outcome: false,
                 last_progress: tokio::time::Instant::now(),
                 prompt_watchdog: None,
+                resumed_session_awaiting_first_prompt: None,
+                unsettled_reply_verify_generation: 0,
+                unsettled_reply_verify: None,
                 commands: None,
                 previous_mode: None,
                 prompt_request: None,

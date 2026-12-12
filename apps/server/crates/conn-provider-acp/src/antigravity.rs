@@ -1368,7 +1368,7 @@ fn subagent(tool: &crate::tools::ToolState) -> Option<crate::grok_background::Su
             .as_str()
             .filter(|_| status == "failed")
             .map(str::to_owned),
-        suppress_normal_tool: false,
+        suppress_normal_tool: true,
     })
 }
 

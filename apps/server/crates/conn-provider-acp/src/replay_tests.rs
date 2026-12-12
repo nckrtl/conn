@@ -10614,6 +10614,27 @@ async fn antigravity_reconcile_surfaces_child_model_and_idles_stop_noticed_child
         }),
         "expected idle subagent.updated after stop notice, got: {subagent_events:?}"
     );
+    let duplicate_tool_items: Vec<Value> = harness
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["type"] == "turn_item.updated"
+                && !matches!(
+                    e["turnItem"]["type"].as_str(),
+                    Some("subagent" | "user_message")
+                )
+                && e["turnItem"]["nativeItemRef"]["nativeId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("call_sub_1"))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        duplicate_tool_items.is_empty(),
+        "invoke_subagent must not emit a duplicate tool turn_item alongside the subagent card: {duplicate_tool_items:?}"
+    );
     assert!(
         !harness.session.has_turn().await,
         "turn must settle instead of waiting forever for a stop-noticed child"

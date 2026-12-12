@@ -302,12 +302,8 @@ impl<E: Env> Mapper<E> {
             }
         } else {
             // Empty-prompt hydration must match existing lineage; only spawn ACKs create it.
-            // Antigravity keeps the normal tool call visible (`suppress_normal_tool: false`) while
-            // still registering its detached subagent for model/lifecycle tracking.
             let hydration_only = update.prompt.is_empty() && update.title.is_none();
-            if hydration_only
-                || (!update.suppress_normal_tool && self.flavor.driver != "antigravity")
-            {
+            if hydration_only || !update.suppress_normal_tool {
                 return;
             }
         }

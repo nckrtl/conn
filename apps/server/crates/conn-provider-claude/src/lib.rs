@@ -13,6 +13,7 @@
 //! See `README.md` in this crate for the event mapping and its known differences.
 
 pub mod attachments;
+mod auto_memory_rollback;
 pub mod catalog;
 pub mod helper;
 pub mod launch;
@@ -376,6 +377,8 @@ pub fn capabilities() -> Value {
             "supportsNativeResume": true,
             "supportsActiveSteering": true,
             "activeSteeringInterruptsTools": false,
+            // A "next" steer waits in Claude Code until the compaction ends, then joins the same turn.
+            "activeSteeringDuringCompaction": true,
             "supportsSteeringByInterruptRestart": false,
             "supportsQueuedMessages": false,
             "terminalStatusQuality": "strong",

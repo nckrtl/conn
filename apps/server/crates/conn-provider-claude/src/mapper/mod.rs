@@ -117,6 +117,9 @@ pub struct Mapper<E: Env> {
     echo_mode: EchoMode,
     /// Claude's pending `ScheduleWakeup` (`scheduledWakeupsByNativeThread`).
     scheduled: wakes::Scheduled,
+    /// CronCreate and /loop jobs live only in the Claude process; each turn's Stop hook reports
+    /// the full list, so the latest one replaces this flag.
+    has_session_crons: bool,
     /// The session began to close: a turn ended from now on ends by the close
     /// ([`conn_provider::TerminalCause::SessionClosed`]).
     closing: bool,
@@ -431,6 +434,7 @@ impl<E: Env> Mapper<E> {
             wakes: wakes::Wakes::default(),
             echo_mode: EchoMode::Unknown,
             scheduled: wakes::Scheduled::default(),
+            has_session_crons: false,
             closing: false,
             catalog: Vec::new(),
             auto_compact_window: None,
@@ -475,6 +479,7 @@ impl<E: Env> Mapper<E> {
         self.echo_mode = EchoMode::Unknown;
         // Replacing the process cancels Claude's wakeup.
         self.scheduled.clear();
+        self.has_session_crons = false;
         // The SDK sends no first roster: a new process starts with none.
         self.roster.clear();
     }
@@ -500,6 +505,11 @@ impl<E: Env> Mapper<E> {
         self.plan_without_approvals = value;
     }
 
+    /// CronCreate and /loop jobs reported by Claude's Stop hook.
+    pub fn set_session_crons(&mut self, active: bool) {
+        self.has_session_crons = active;
+    }
+
     /// Subagents still running, or Claude output waiting for a continuation turn.
     pub fn has_pending_background_work(&self) -> bool {
         // A wakeup can be up to an hour out, past the idle timeout, and dies with the process.
@@ -507,6 +517,7 @@ impl<E: Env> Mapper<E> {
             || self.continuation_requested
             || !self.roster.is_empty()
             || self.scheduled.due.is_some()
+            || self.has_session_crons
     }
 
     /// Sizes of every collection that outlives a turn, for the memory checks.
@@ -595,6 +606,7 @@ impl<E: Env> Mapper<E> {
         let had = self.roster.clear() || shown;
         self.roster.forget_wakes();
         self.scheduled.clear();
+        self.has_session_crons = false;
         self.wakes.clear();
         self.wake.clear();
         self.continuation_requested = false;
@@ -1264,6 +1276,36 @@ impl<E: Env> Mapper<E> {
             _ => {}
         }
         let now = self.env.now();
+        if msg.subtype == "init"
+            && let Some(id) = msg.session_id.as_deref().filter(|id| !id.is_empty())
+        {
+            if let Some(turn) = &mut self.turn {
+                if turn.provider_thread["nativeThreadRef"]["nativeId"] != id {
+                    turn.provider_thread["nativeThreadRef"] =
+                        json!({"driver": DRIVER, "nativeId": id, "strength": "strong"});
+                    turn.provider_thread["nativeConversationHeadRef"] = Value::Null;
+                    turn.provider_thread["updatedAt"] = json!(now);
+                    self.last_provider_thread = Some(turn.provider_thread.clone());
+                    emit(
+                        out,
+                        |provider_thread| ProviderEvent::ProviderThreadUpdated { provider_thread },
+                        turn.provider_thread.clone(),
+                    );
+                }
+            } else if let Some(last) = self.last_provider_thread.as_mut()
+                && last["nativeThreadRef"]["nativeId"] != id
+            {
+                last["nativeThreadRef"] =
+                    json!({"driver": DRIVER, "nativeId": id, "strength": "strong"});
+                last["nativeConversationHeadRef"] = Value::Null;
+                last["updatedAt"] = json!(now);
+                emit(
+                    out,
+                    |provider_thread| ProviderEvent::ProviderThreadUpdated { provider_thread },
+                    last.clone(),
+                );
+            }
+        }
         let Some(turn) = &mut self.turn else {
             return;
         };
@@ -1275,20 +1317,6 @@ impl<E: Env> Mapper<E> {
                     .filter(|s| !s.is_empty());
             }
             "init" => {
-                if let Some(id) = msg.session_id.filter(|id| !id.is_empty())
-                    && turn.provider_thread["nativeThreadRef"]["nativeId"] != id
-                {
-                    turn.provider_thread["nativeThreadRef"] =
-                        json!({"driver": DRIVER,"nativeId":id,"strength":"strong"});
-                    turn.provider_thread["nativeConversationHeadRef"] = Value::Null;
-                    turn.provider_thread["updatedAt"] = json!(now);
-                    self.last_provider_thread = Some(turn.provider_thread.clone());
-                    emit(
-                        out,
-                        |provider_thread| ProviderEvent::ProviderThreadUpdated { provider_thread },
-                        turn.provider_thread.clone(),
-                    );
-                }
                 if let Some(mode) = msg.permission_mode {
                     turn.permission_mode = mode;
                 }
@@ -1792,6 +1820,7 @@ impl<E: Env> Mapper<E> {
         self.wakes.clear();
         // An exited process loses its wakeup.
         self.scheduled.clear();
+        self.has_session_crons = false;
         let Some(turn) = &self.turn else {
             return out;
         };
@@ -1950,6 +1979,7 @@ impl<E: Env> Mapper<E> {
             // A Stop cancels Claude's wakeup; a failed turn on a live process leaves it.
             if status != TurnStatus::Failed {
                 self.scheduled.clear();
+                self.has_session_crons = false;
             }
         }
         thread["pendingBackgroundTasks"] = self.roster.published(

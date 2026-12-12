@@ -215,7 +215,7 @@ pub(crate) fn usage_compact_window(
     }
     let valid_window = |number: u64| (100_000..=1_000_000).contains(&number).then_some(number);
     if let Some(window) = env_setting("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
-        .and_then(|s| s.trim().parse().ok())
+        .and_then(parse_claude_env_token_count)
         .and_then(valid_window)
     {
         return Some(window);
@@ -243,6 +243,29 @@ pub(crate) fn usage_compact_window(
         }
     }
     None
+}
+
+/// Claude Code reads token-count env values like `"400k"` or `"1M"`: trimmed, optional `k`/`m` multiplier.
+fn parse_claude_env_token_count(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (digits, multiplier) = match trimmed.as_bytes().last().copied() {
+        Some(b'k' | b'K') => (&trimmed[..trimmed.len() - 1], 1_000.0_f64),
+        Some(b'm' | b'M') => (&trimmed[..trimmed.len() - 1], 1_000_000.0_f64),
+        _ => (trimmed, 1.0_f64),
+    };
+    let digits = digits.trim();
+    if digits.is_empty() {
+        return None;
+    }
+    let number: f64 = digits.parse().ok()?;
+    let scaled = number * multiplier;
+    if !scaled.is_finite() || scaled < 0.0 || scaled.fract() != 0.0 || scaled > u64::MAX as f64 {
+        return None;
+    }
+    Some(scaled as u64)
 }
 
 /// `path.resolve` against the server's working folder.
@@ -960,6 +983,12 @@ mod tests {
         config.launch_args =
             r#"--settings '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"250000"}}'"#.to_owned();
         assert_eq!(window(&config), Some(250_000));
+        config.launch_args =
+            r#"--settings '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"400k"}}'"#.to_owned();
+        assert_eq!(window(&config), Some(400_000));
+        config.launch_args =
+            r#"--settings '{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"1M"}}'"#.to_owned();
+        assert_eq!(window(&config), Some(1_000_000));
         config.auto_compact_window = Some(120_000);
         assert_eq!(window(&config), Some(120_000));
         std::fs::write(&local, r#"{"autoCompactEnabled":false}"#).unwrap();

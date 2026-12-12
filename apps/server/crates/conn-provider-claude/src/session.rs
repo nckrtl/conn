@@ -98,6 +98,18 @@ impl ModelLedgers {
             map.order.retain(|id| id != session_id);
         }
     }
+
+    pub(crate) fn rename(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut map = crate::lock(&self.0);
+        if let Some(ledger) = map.entries.remove(from) {
+            map.order.retain(|id| id != from && id != to);
+            map.order.push_back(to.to_owned());
+            map.entries.insert(to.to_owned(), ledger);
+        }
+    }
 }
 
 /// Native sessions Claude Code reported gone on resume (T3's `missingNativeThreads`). The
@@ -220,6 +232,9 @@ struct State {
     generation: u64,
     /// Native ids that have a conversation on disk, so the next query uses `resume`.
     resumable: HashSet<String>,
+    /// `/clear` or a start-up retry moves a live process to a new native session id; keep the
+    /// old -> current mapping so stale snapshots and racing calls still resolve to it.
+    adopted_native_ids: HashMap<String, String>,
     mcp_servers: Vec<McpServer>,
     /// Inline attachment bytes sent so far (`claudeAttachmentBudget`).
     attachment_budget: attachments::Budget,
@@ -237,6 +252,30 @@ struct State {
     tails: HashMap<String, crate::tail::Tail>,
     /// MCP app notes in Claude's history, and those the running turn offered.
     app_context: AppContextState,
+}
+
+impl State {
+    fn resolve_native_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.adopted_native_ids.get(id).map_or(id, String::as_str)
+    }
+
+    fn record_adopted_native_id(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        for adopted in self.adopted_native_ids.values_mut() {
+            if adopted == from {
+                *adopted = to.to_owned();
+            }
+        }
+        self.adopted_native_ids
+            .insert(from.to_owned(), to.to_owned());
+    }
+
+    fn clear_adopted_native_ids(&mut self, id: &str) {
+        self.adopted_native_ids
+            .retain(|origin, adopted| origin != id && adopted != id);
+    }
 }
 
 /// Notes by key: text and the offer that sent it.
@@ -260,6 +299,19 @@ struct AppContextState {
 }
 
 impl AppContextState {
+    fn rename(&mut self, from: &str, to: &str) {
+        if let Some((id, _)) = self.delivered.as_mut()
+            && id == from
+        {
+            *id = to.to_owned();
+        }
+        if let Some((id, _)) = self.offered.as_mut()
+            && id == from
+        {
+            *id = to.to_owned();
+        }
+    }
+
     /// The entries the native thread has not yet seen with their current text. A steer also
     /// counts what its running turn offered.
     fn unseen<'a>(
@@ -499,6 +551,7 @@ impl ClaudeSession {
                 live: None,
                 generation: 0,
                 resumable: HashSet::new(),
+                adopted_native_ids: HashMap::new(),
                 // Registered with `setMcpServers` once the first query is initialized, as
                 // T3's query runner does, so taking them at open sends the same.
                 mcp_servers,
@@ -733,10 +786,15 @@ impl Inner {
 
     fn bound_query(&self, thread: &ProviderThread) -> ProviderResult<QueryHandle> {
         let native = native_thread_id(thread);
-        self.lock()
+        let state = self.lock();
+        state
             .live
             .as_ref()
-            .filter(|l| native.as_deref() == Some(l.native_thread_id.as_str()) && l.query.is_open())
+            .filter(|l| {
+                native.as_deref().map(|n| state.resolve_native_id(n))
+                    == Some(l.native_thread_id.as_str())
+                    && l.query.is_open()
+            })
             .map(|l| l.query.clone())
             .ok_or(ProviderError::SessionStopped)
     }
@@ -748,7 +806,9 @@ impl Inner {
             .live
             .as_ref()
             .filter(|live| {
-                native.as_deref() == Some(live.native_thread_id.as_str()) && live.query.is_open()
+                native.as_deref().map(|n| state.resolve_native_id(n))
+                    == Some(live.native_thread_id.as_str())
+                    && live.query.is_open()
             })
             .ok_or(ProviderError::SessionStopped)?;
         if !live.mcp_apps_capable {
@@ -1120,6 +1180,7 @@ async fn drive(
                 }
                 if value["type"] == "system" && value["subtype"] == "init" {
                     note_init(
+                        &inner,
                         &mut inner.lock(),
                         generation,
                         &value,
@@ -1224,9 +1285,12 @@ async fn drive(
                 }
                 message
             }
-            Some(QueryEvent::Request { id, kind, .. }) if kind == "stopHook" => {
+            Some(QueryEvent::Request { id, kind, args }) if kind == "stopHook" => {
                 let check = {
-                    let state = inner.lock();
+                    let mut state = inner.lock();
+                    if let Some(crons) = args.get("session_crons").and_then(Value::as_array) {
+                        state.mapper.set_session_crons(!crons.is_empty());
+                    }
                     state
                         .mapper
                         .active_goal()
@@ -1376,17 +1440,33 @@ fn left_no_session(live: &Live) -> bool {
 }
 
 /// The first `init` of a query tells the mode the CLI opened in.
-fn note_init(state: &mut State, generation: u64, init: &Value, stopping: bool) {
+fn note_init(inner: &Inner, state: &mut State, generation: u64, init: &Value, stopping: bool) {
     if let Some(live) = state.live.as_mut().filter(|l| l.generation == generation)
         && let Some(id) = init["session_id"].as_str().filter(|id| !id.is_empty())
         && id != live.native_thread_id
     {
+        let was_initialized = live.received_init;
         let old = std::mem::replace(&mut live.native_thread_id, id.to_owned());
+        state.record_adopted_native_id(&old, id);
         state.resumable.remove(&old);
         state.resumable.insert(id.to_owned());
-        state.app_context.reset();
-        state.attachment_budget = attachments::Budget::default();
-        state.attachment_thread = Some(id.to_owned());
+        inner.model_ledgers.rename(&old, id);
+        {
+            let mut titles = crate::lock(&inner.applied_titles);
+            if let Some(title) = titles.remove(&old) {
+                titles.insert(id.to_owned(), title);
+            }
+        }
+        if was_initialized {
+            state.app_context.reset();
+            state.attachment_budget = attachments::Budget::default();
+            state.attachment_thread = Some(id.to_owned());
+        } else {
+            state.app_context.rename(&old, id);
+            if state.attachment_thread.as_deref() == Some(old.as_str()) {
+                state.attachment_thread = Some(id.to_owned());
+            }
+        }
     }
     if let Some(live) = state
         .live
@@ -1739,6 +1819,22 @@ fn native_thread_id(thread: &ProviderThread) -> Option<String> {
         .map(str::to_string)
 }
 
+fn adopt_provider_thread(thread: &mut ProviderThread, native_id: &str) {
+    if native_thread_id(thread).as_deref() == Some(native_id) {
+        return;
+    }
+    let mut value = to_json(thread);
+    value["nativeThreadRef"] = json!({
+        "driver": crate::DRIVER,
+        "nativeId": native_id,
+        "strength": "strong",
+    });
+    value["nativeConversationHeadRef"] = Value::Null;
+    if let Ok(adopted) = from_json(value) {
+        *thread = adopted;
+    }
+}
+
 /// The message to resume at after a rollback (`getNativeConversationHeadId`).
 fn conversation_head(thread: &Value) -> Option<String> {
     thread["nativeConversationHeadRef"]["nativeId"]
@@ -1914,8 +2010,9 @@ impl ClaudeSession {
     /// Returns the policy in force.
     async fn prepare(&self, input: &TurnInput) -> ProviderResult<QueryPolicy> {
         let inner = &self.inner;
-        let native = native_thread_id(&input.provider_thread)
+        let requested_native = native_thread_id(&input.provider_thread)
             .ok_or_else(|| failed_err("start_turn", "provider thread has no native Claude id"))?;
+        let native = inner.lock().resolve_native_id(&requested_native).to_owned();
         let (model, effort, selection_settings) =
             model_selection(&input.model_selection, &inner.config);
         // `resolveSettings` may wait for the SDK host to launch; nothing is open yet.
@@ -2185,7 +2282,7 @@ impl ClaudeSession {
                         }
                     };
                 live.query.is_open()
-                    && native.is_none_or(|n| n == live.native_thread_id)
+                    && native.is_none_or(|n| state.resolve_native_id(n) == live.native_thread_id)
                     && !same_identity
                     && can_apply
                     && model_ok
@@ -2199,7 +2296,7 @@ impl ClaudeSession {
     }
 
     /// The provider's continuation turn: replays the output held for it.
-    async fn start_continuation(&self, input: TurnInput) -> ProviderResult<()> {
+    async fn start_continuation(&self, mut input: TurnInput) -> ProviderResult<()> {
         let (outs, query) = {
             let mut state = self.inner.lock();
             if state.mapper.turn_active() {
@@ -2210,13 +2307,14 @@ impl ClaudeSession {
             };
             let query = live.query.clone();
             let mode = live.permission_mode.clone();
+            adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
             (state.mapper.begin_continuation(&input, &mode), query)
         };
         self.inner.deliver(Some(&query), outs).await;
         Ok(())
     }
 
-    async fn start_turn_inner(&self, input: TurnInput) -> ProviderResult<()> {
+    async fn start_turn_inner(&self, mut input: TurnInput) -> ProviderResult<()> {
         // T3 emits the provider turn right after `query()`, which returns at once. Ours opens
         // the query through the SDK host, and on a cold start the host first has to launch
         // (about 3.5 s, also for `resolveSettings`). With no live query the turn opens now, so
@@ -2246,7 +2344,11 @@ impl ClaudeSession {
                 ));
             }
             let stored = attachments::Budget::restore(&to_json(&input.provider_thread));
-            let native = native_thread_id(&input.provider_thread);
+            let native = native_thread_id(&input.provider_thread)
+                .map(|n| state.resolve_native_id(&n).to_owned());
+            if let Some(native) = &native {
+                adopt_provider_thread(&mut input.provider_thread, native);
+            }
             // A resume of a session Claude Code reported gone fails before any turn opens, as
             // T3 emits nothing before its query opens; the engine then recovers the run.
             if let Some(native) = &native
@@ -2360,6 +2462,9 @@ impl ClaudeSession {
                 state.mapper.set_permission_mode(&mode);
                 Vec::new()
             } else {
+                if let Some(live) = &state.live {
+                    adopt_provider_thread(&mut input.provider_thread, &live.native_thread_id);
+                }
                 state.mapper.begin_turn(&input, &mode)
             };
             let uuid = SystemEnv.uuid();
@@ -2494,6 +2599,7 @@ impl ClaudeSession {
             let mut state = inner.lock();
             state.generation += 1;
             let generation = state.generation;
+            state.clear_adopted_native_ids(&input.native_thread_id);
             state
                 .mapper
                 .new_process_with_ledger(generation, initial_ledger);
@@ -2606,10 +2712,11 @@ impl ClaudeSession {
     async fn release(&self, native: &str) {
         let live = {
             let mut state = self.inner.lock();
+            let resolved = state.resolve_native_id(native).to_owned();
             if state
                 .live
                 .as_ref()
-                .is_some_and(|l| l.native_thread_id == native)
+                .is_some_and(|l| l.native_thread_id == resolved)
             {
                 state.live.take()
             } else {
@@ -2955,16 +3062,19 @@ impl Session for ClaudeSession {
         input: ResumeThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
-            let native = native_thread_id(&input.provider_thread).ok_or_else(|| {
+            let requested_native = native_thread_id(&input.provider_thread).ok_or_else(|| {
                 failed_err("resume_thread", "provider thread has no native Claude id")
             })?;
             // A live process holds the conversation even before saving it.
-            let live_native = self
-                .inner
-                .lock()
-                .live
-                .as_ref()
-                .is_some_and(|l| l.native_thread_id == native);
+            let (native, live_native) = {
+                let state = self.inner.lock();
+                let native = state.resolve_native_id(&requested_native).to_owned();
+                let live_native = state
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.native_thread_id == native);
+                (native, live_native)
+            };
             if !live_native && self.inner.missing_sessions.contains(&native) {
                 return Err(missing_session_err(&native));
             }
@@ -3181,8 +3291,9 @@ impl Session for ClaudeSession {
                 if state.mapper.turn_active() {
                     return Ok(());
                 }
+                let resolved = state.resolve_native_id(&native).to_owned();
                 match &state.live {
-                    Some(live) if live.native_thread_id == native => state.live.take(),
+                    Some(live) if live.native_thread_id == resolved => state.live.take(),
                     _ => None,
                 }
             };
@@ -3313,10 +3424,43 @@ impl Session for ClaudeSession {
             // The rewound history may no longer hold the turns that carried app notes.
             self.inner.lock().app_context.reset();
             let thread = to_json(&input.provider_thread);
-            let native = native_thread_id(&input.provider_thread).ok_or_else(|| {
+            let requested_native = native_thread_id(&input.provider_thread).ok_or_else(|| {
                 failed_err("rollback_thread", "provider thread has no native Claude id")
             })?;
+            let native = self
+                .inner
+                .lock()
+                .resolve_native_id(&requested_native)
+                .to_owned();
             self.release(&native).await;
+            let (undo_memory, cursor_uuid) = match &input.target {
+                RollbackTarget::ThreadStart { .. } => (
+                    true,
+                    thread["nativeMetadata"]["forkHeadMessageId"]
+                        .as_str()
+                        .map(str::to_owned),
+                ),
+                RollbackTarget::ProviderTurn { provider_turn, .. } => {
+                    let cursor = turn_cursor(&to_json(provider_turn));
+                    (cursor.is_some(), cursor)
+                }
+            };
+            if undo_memory {
+                let thread_id = thread["appThreadId"].as_str().unwrap_or("");
+                let env = self.environment(thread_id, true).await;
+                let projects_dir = launch::workflow_files_root(&env, None);
+                let head_uuid = conversation_head(&thread);
+                let native_for_undo = native.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::auto_memory_rollback::undo_removed_auto_memory_writes(
+                        &projects_dir,
+                        &native_for_undo,
+                        head_uuid.as_deref(),
+                        cursor_uuid.as_deref(),
+                    );
+                })
+                .await;
+            }
             let rolled = match input.target {
                 RollbackTarget::ThreadStart { .. }
                     if thread["nativeMetadata"]["forkHeadMessageId"].is_string() =>
@@ -3479,7 +3623,8 @@ impl Session for ClaudeSession {
             let row = to_json(&input.provider_thread);
             let query = {
                 let mut state = self.inner.lock();
-                let native = native_thread_id(&input.provider_thread);
+                let native = native_thread_id(&input.provider_thread)
+                    .map(|n| state.resolve_native_id(&n).to_owned());
                 let live = state
                     .live
                     .as_ref()

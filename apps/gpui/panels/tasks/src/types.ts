@@ -234,6 +234,8 @@ export interface InsightsBreakdownRow {
   label: string;
   tasks?: number | null;
   merged?: number | null;
+  /** Orbit Omega: completed tasks, merged or not. Absent on older Orbits. */
+  completed?: number | null;
   tokens_per_merged_pr?: number | null;
   lead_time_ms?: number | null;
 }

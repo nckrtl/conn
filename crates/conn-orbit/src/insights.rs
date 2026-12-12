@@ -290,7 +290,7 @@ fn every_bucket(buckets: &[InsightsBucket], period: InsightsPeriod) -> Vec<Insig
     filled
 }
 
-/// The insight over time, one continuous line over the whole period: merges summed over a trailing
+/// The insight over time, one continuous line over the whole period: completed tasks summed over a trailing
 /// window (7 days in 30d, 3 days or hours else); every other number per day, or per hour in 24h.
 /// A bucket without a value charts as 0. Tokens per task falls back to weeks when no bucket has it.
 pub fn insight_trend(insights: Option<&TaskInsights>, id: InsightId) -> Option<Vec<TrendPoint>> {
@@ -337,7 +337,8 @@ pub fn insight_trend(insights: Option<&TaskInsights>, id: InsightId) -> Option<V
     )
 }
 
-/// Merges summed over a trailing window of buckets, one point every `step` buckets, ending at the newest.
+/// Completed tasks summed over a trailing window of buckets, one point every `step` buckets, ending
+/// at the newest. A bucket without Orbit's `completed` counts its merges, as older Orbits report.
 fn trailing(buckets: &[InsightsBucket], step: usize, window: usize) -> Vec<TrendPoint> {
     let mut points = Vec::new();
     let mut end = buckets.len();
@@ -346,7 +347,10 @@ fn trailing(buckets: &[InsightsBucket], step: usize, window: usize) -> Vec<Trend
         let span = &buckets[(last + 1).saturating_sub(window)..=last];
         points.push(TrendPoint {
             date: buckets[last].date.clone(),
-            value: span.iter().map(|b| b.merged).sum(),
+            value: span
+                .iter()
+                .map(|b| b.values.completed.unwrap_or(b.merged))
+                .sum(),
         });
         end = end.saturating_sub(step);
     }
@@ -429,7 +433,10 @@ pub fn insight_by_provider(insights: Option<&TaskInsights>, id: InsightId) -> Ve
                 return None;
             }
             if field == Field::Merged {
-                let value = rows.iter().map(|row| row.merged.unwrap_or(0.0)).sum();
+                let value = rows
+                    .iter()
+                    .map(|row| row.completed.or(row.merged).unwrap_or(0.0))
+                    .sum();
                 return Some(ProviderValue {
                     provider,
                     value: Some(value),
@@ -937,6 +944,81 @@ mod tests {
         );
     }
 
+    /// Orbit PR #113: Omega counts completed tasks that have not merged yet. The headline, the
+    /// sparkline and the provider split all count them.
+    #[test]
+    fn counts_completed_tasks_that_have_not_merged_yet() {
+        let project = serde_json::json!({
+            "project_id": 7,
+            "throughput": { "completed": 2, "failed": 0, "merged": 0 },
+            "cycle_time_seconds": { "samples": 2, "p50": 60.0, "p90": 90.0, "p95": 95.0 },
+            "review_rounds": 1,
+            "failure_causes": {}
+        });
+        let bucket = |key: &str, at: &str, completed: u32| serde_json::json!({ key: at, "tasks": completed, "completed": completed, "merged": 0 });
+        let wire = |period: &str, daily, hourly| {
+            serde_json::json!({ "data": {
+                "period": period,
+                "current": { "tasks": 2, "completed": 2, "merged": 0 },
+                "previous": { "tasks": 0, "completed": 0, "merged": 0 },
+                "weekly": [],
+                "daily": daily,
+                "hourly": hourly,
+                "breakdowns": { "model": [
+                    { "key": "claude-opus-5-5", "label": "Opus", "tasks": 1, "completed": 1, "merged": 0 },
+                    { "key": "gpt-5.5-codex", "label": "Codex", "tasks": 1, "completed": 1, "merged": 0 }
+                ] },
+                "projects": [project.clone()]
+            } })
+        };
+        let pv = |provider, value| ProviderValue { provider, value };
+        let cases = [
+            wire(
+                "7d",
+                serde_json::json!([
+                    bucket("date", "2026-11-18", 0),
+                    bucket("date", "2026-11-19", 2)
+                ]),
+                serde_json::json!([]),
+            ),
+            wire(
+                "24h",
+                serde_json::json!([]),
+                serde_json::json!([
+                    bucket("hour", "2026-11-19T10:00:00+00:00", 1),
+                    bucket("hour", "2026-11-19T11:00:00+00:00", 1)
+                ]),
+            ),
+        ];
+        for json in cases {
+            let i = super::super::tasks::decode_task_insights(&json).expect("decodes");
+            assert_eq!(i.projects.len(), 1);
+            assert_eq!(i.projects[0].throughput.completed, 2);
+            assert_eq!(i.by_model[0].completed, Some(1.0));
+            assert_eq!(
+                insight_result(Some(&i), InsightId::Completed).value,
+                Some(2.0)
+            );
+            let trend = insight_trend(Some(&i), InsightId::Completed).expect("trend");
+            assert_eq!(trend.last().map(|p| p.value), Some(2.0));
+            assert_eq!(
+                insight_by_provider(Some(&i), InsightId::Completed),
+                vec![
+                    pv(InsightProvider::Codex, Some(1.0)),
+                    pv(InsightProvider::Claude, Some(1.0))
+                ]
+            );
+            // Merge-based numbers still read merges.
+            assert_eq!(
+                insight_by_provider(Some(&i), InsightId::Tokens),
+                vec![
+                    pv(InsightProvider::Codex, None),
+                    pv(InsightProvider::Claude, None)
+                ]
+            );
+        }
+    }
+
     #[test]
     fn splits_by_provider_weighting_models_by_merges() {
         let row = |key: &str, merged: f64, tokens: Option<f64>| InsightsBreakdownRow {
@@ -944,6 +1026,7 @@ mod tests {
             label: key.to_owned(),
             tasks: Some(merged),
             merged: Some(merged),
+            completed: None,
             tokens_per_merged_pr: tokens,
             lead_time_ms: None,
         };

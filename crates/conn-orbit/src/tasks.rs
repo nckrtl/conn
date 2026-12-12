@@ -666,6 +666,13 @@ pub struct InsightsBreakdownRow {
     pub tasks: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub merged: Option<f64>,
+    /// Orbit Omega: completed tasks, merged or not. Absent on older Orbits.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_number"
+    )]
+    pub completed: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     pub tokens_per_merged_pr: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
@@ -875,8 +882,15 @@ pub fn decode_error_envelope(json: &Value) -> Option<(String, String)> {
 
 fn decode_bucket(row: &Value, key: &str) -> Option<InsightsBucket> {
     let date = row.get(key)?.as_str()?.to_owned();
-    let merged = row.get("merged")?.as_f64()?;
     let values = InsightsSummary::deserialize(row).ok()?;
+    // Orbit Omega may report only `completed`; a bucket needs one of the two counts.
+    let merged = match row.get("merged").and_then(Value::as_f64) {
+        Some(merged) => merged,
+        None => {
+            values.completed?;
+            0.0
+        }
+    };
     Some(InsightsBucket {
         date,
         merged,
@@ -936,6 +950,8 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
         None => Vec::new(),
         Some(breakdowns) => each_row(optional_rows(breakdowns.as_object()?.get("model"))?),
     };
+    // Optional and new: anything but an array of rows is ignored, not a failed answer.
+    let projects = optional_rows(data.get("projects")).map_or_else(Vec::new, each_row);
     Some(TaskInsights {
         period,
         current,
@@ -944,7 +960,7 @@ pub fn decode_task_insights(json: &Value) -> Option<TaskInsights> {
         daily,
         hourly,
         by_model,
-        projects: Vec::new(),
+        projects,
     })
 }
 
@@ -1129,6 +1145,62 @@ mod tests {
 
     fn data_mut(json: &mut Value) -> &mut Value {
         &mut json["data"]
+    }
+
+    fn insights_wire(projects: Value, daily: Value) -> Value {
+        json!({ "data": {
+            "period": "7d",
+            "current": { "tasks": 2, "completed": 2, "merged": 0 },
+            "previous": {},
+            "daily": daily,
+            "projects": projects
+        } })
+    }
+
+    #[test]
+    fn keeps_buckets_with_completed_but_no_merged() {
+        let daily = json!([
+            { "date": "2026-11-17", "completed": 2 },
+            { "date": "2026-11-18", "completed": 1, "merged": null },
+            { "date": "2026-11-19", "merged": 3 },
+            { "date": "2026-11-20", "tasks": 4 }
+        ]);
+        let insights = decode_task_insights(&insights_wire(json!([]), daily)).expect("decodes");
+        let read: Vec<_> = insights
+            .daily
+            .iter()
+            .map(|b| (b.date.as_str(), b.merged, b.values.completed))
+            .collect();
+        assert_eq!(
+            read,
+            vec![
+                ("2026-11-17", 0.0, Some(2.0)),
+                ("2026-11-18", 0.0, Some(1.0)),
+                ("2026-11-19", 3.0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_projects_that_are_not_an_array_and_drops_malformed_rows() {
+        for projects in [json!(7), json!("seven"), json!({ "project_id": 7 })] {
+            let insights =
+                decode_task_insights(&insights_wire(projects, json!([]))).expect("decodes");
+            assert!(insights.projects.is_empty());
+        }
+        let projects = json!([
+            { "project_id": 7, "throughput": {} },
+            {
+                "project_id": 8,
+                "throughput": { "completed": 2, "failed": 0, "merged": 0 },
+                "cycle_time_seconds": { "samples": 0, "p50": null, "p90": null, "p95": null },
+                "review_rounds": 0,
+                "failure_causes": {}
+            }
+        ]);
+        let insights = decode_task_insights(&insights_wire(projects, json!([]))).expect("decodes");
+        let ids: Vec<_> = insights.projects.iter().map(|p| p.project_id).collect();
+        assert_eq!(ids, vec![8]);
     }
 
     #[test]

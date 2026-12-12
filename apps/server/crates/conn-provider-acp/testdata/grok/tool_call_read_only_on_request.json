@@ -7711,7 +7711,7 @@
     "type": "approval_request",
     "requestId": "runtime-request:provider:grok:provider-turn:provider-turn%3Aprovider%3Agrok%3Anative-turn%3Aprovider-instance%253Agrok%253A00000000-0000-4000-8000-000000000001%253Aturn%253A1:native-request:call-7e5f9458-5b2f-4e1b-aebb-54fa38269e68-0:93cc7724-4120-478e-ac3c-e12809d7e033",
     "requestKind": "file-change",
-    "prompt": "Changed files",
+    "prompt": "<workspace>/.codex-probe-write-action.txt",
     "options": [
      {
       "decision": "cancel",

@@ -91,6 +91,29 @@ impl AntigravityProvider {
         }
     }
 
+    /// The model the picker advertises as the default (`aliases` contains `antigravity-default`),
+    /// falling back to the catalog's `defaultChatModel` before any snapshot has a default.
+    fn resolved_default_model(&self) -> Option<String> {
+        let catalog = antigravity::catalog(&self.config.model_manifest);
+        let mut models = self
+            .observed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .clone();
+        antigravity::apply_catalog(&mut models, catalog.as_ref());
+        let from_observed = models
+            .iter()
+            .find(|model| {
+                model["aliases"]
+                    .as_array()
+                    .is_some_and(|aliases| aliases.iter().any(|a| a == antigravity::DEFAULT_MODEL))
+            })
+            .and_then(|model| model["slug"].as_str())
+            .map(str::to_owned);
+        from_observed.or_else(|| catalog.and_then(|c| c.default_model))
+    }
+
     /// The agent process for a session in `cwd`: `agy acp` from the resolved executable, in
     /// the thread's own app-data slot (a disposable one without a thread), which it also
     /// returns.
@@ -158,7 +181,7 @@ impl AntigravityProvider {
                 let mut current = lock(&observed);
                 *current = match update {
                     session::CatalogUpdate::ConfigOptions(options) => {
-                        antigravity::config_options_updated(&current, options)
+                        antigravity::config_options_updated(&current, options, cwd.is_none())
                     }
                     session::CatalogUpdate::AvailableCommands(commands) => {
                         let now = conn_support::time::now_iso();
@@ -324,10 +347,7 @@ impl AntigravityProvider {
             profile: Some(self.dirs.profile.clone()),
             app_data: Some(slot.dir),
             skill_cli: None,
-            default_model: workspace
-                .then(|| antigravity::catalog(&self.config.model_manifest))
-                .flatten()
-                .and_then(|catalog| catalog.default_model),
+            default_model: workspace.then(|| self.resolved_default_model()).flatten(),
             observer: Some(self.observer(workspace.then(|| cwd.clone()))),
             tool_results: self.config.tool_results.clone(),
         };
@@ -834,8 +854,7 @@ impl Provider for AntigravityProvider {
                 antigravity: Some(crate::text_generation::Antigravity {
                     profile: self.dirs.profile.clone(),
                     auth_method: self.settings.auth_method.clone(),
-                    default_model: antigravity::catalog(&self.config.model_manifest)
-                        .and_then(|catalog| catalog.default_model),
+                    default_model: self.resolved_default_model(),
                 }),
             }
             .generate(request)
@@ -1369,6 +1388,40 @@ mod tests {
         assert_eq!(old["isLegacy"], true);
         let catalog = antigravity::catalog(&live).unwrap();
         assert_eq!(catalog.default_model.as_deref(), Some("gemini-b"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolved_default_model_prefers_catalog_default_over_live_session_model() {
+        let live = conn_provider::LiveManifest::default();
+        live.set(json!({"providers": {"antigravity": {
+            "profiles": {},
+            "defaults": {"chat": "gemini-3.8-flash-high"},
+            "models": [{"slug": "gemini-3.8-flash-high", "name": "Flash", "status": "current"}]
+        }}}));
+        let (provider, _scripts, dir, _) = provider_with(vec![], live);
+        // Live session on a non-default model (`gemini-4-carbon`) updates `observed.models`
+        // so `antigravity-default` sits on `gemini-4-carbon` in raw `observed.models`.
+        let live_options = json!([{
+            "id": "model",
+            "type": "select",
+            "currentValue": "gemini-4-carbon",
+            "options": [
+                {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}
+            ]
+        }]);
+        {
+            let mut observed = provider.observed.lock().unwrap();
+            observed.authenticated = true;
+            *observed = antigravity::config_options_updated(&observed, &live_options, false);
+        }
+        // `resolved_default_model` applies the catalog first, so it returns the catalog default
+        // (`gemini-3.8-flash`, resolved from runtime 1.3 `gemini-3.8-flash-high`), not `gemini-4-carbon`.
+        assert_eq!(
+            provider.resolved_default_model().as_deref(),
+            Some("gemini-3.8-flash")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

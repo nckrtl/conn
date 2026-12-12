@@ -934,10 +934,20 @@ fn model_options(setup: &Value) -> (Option<String>, Option<String>, Vec<String>)
     )
 }
 
+/// `legacyAntigravityFamily`: the listed model a runtime 1.3 ID belongs to (`gemini-3.8-flash`
+/// for `gemini-3.8-flash-high`). Picks the longest matching family prefix.
+pub(crate) fn legacy_family(listed: &[String], model: &str) -> Option<String> {
+    listed
+        .iter()
+        .filter(|family| model.starts_with(&format!("{family}-")))
+        .max_by_key(|family| family.len())
+        .cloned()
+}
+
 /// `applyAntigravityAcpModelSelection`: the `model` config option and value to set, `None`
 /// when the session keeps its model, or the refusal T3 gives. A selection that asks for the
-/// default takes the catalog's `default_model` when the agent lists it (or its family), else
-/// keeps the session's own model.
+/// default takes the advertised default (resolving a runtime 1.3 ID to its listed family so
+/// Default never forces a thinking level), else keeps the session's own model.
 pub(crate) fn model_switch(
     setup: &Value,
     model: &str,
@@ -945,17 +955,17 @@ pub(crate) fn model_switch(
 ) -> Result<Option<(String, String)>, String> {
     let (config_id, current, options) = model_options(setup);
     let explicit = !model.is_empty() && model != DEFAULT_MODEL;
-    let legacy_family = |model: &str| {
-        options
-            .iter()
-            .any(|family| model.starts_with(&format!("{family}-")))
-    };
     let resolved = if explicit {
         Some(model.to_owned())
     } else {
         default_model
-            .filter(|d| options.iter().any(|o| o == d) || legacy_family(d))
-            .map(str::to_owned)
+            .and_then(|d| {
+                if options.iter().any(|o| o == d) {
+                    Some(d.to_owned())
+                } else {
+                    legacy_family(&options, d)
+                }
+            })
             .or_else(|| current.clone())
     };
     let Some(resolved) = resolved else {
@@ -970,8 +980,8 @@ pub(crate) fn model_switch(
     if options.contains(&resolved) {
         return Ok(Some((config_id, resolved)));
     }
-    // `legacyAntigravityFamily`: 1.3 ids such as `gemini-3.8-flash-high` still work.
-    if legacy_family(&resolved) {
+    // `legacyAntigravityFamily`: a saved 1.3 id such as `gemini-3.8-flash-high` still passes through.
+    if legacy_family(&options, &resolved).is_some() {
         return Ok(Some((config_id, resolved)));
     }
     Err(format!(
@@ -1462,6 +1472,7 @@ pub static ANTIGRAVITY: Flavor = Flavor {
     stop: StopStyle::Cancel,
     completion: Completion::Reply,
     approval_options,
+    approval_presentation: Some(approval_presentation),
     prompt_failure: |message, code| {
         crate::flavor::provider_failure(message, "provider_error", code)
     },
@@ -1498,6 +1509,111 @@ pub static ANTIGRAVITY: Flavor = Flavor {
     rpc_failure,
     stdout_signal: Some(stdout_signal),
 };
+
+const ANTIGRAVITY_COMMAND_INPUT_KEYS: [&str; 4] =
+    ["CommandLine", "command_line", "commandLine", "command"];
+const ANTIGRAVITY_COMMAND_OUTPUT_KEYS: [&str; 2] = ["commandLine", "command_line"];
+const ANTIGRAVITY_EDIT_PATH_KEYS: [&str; 5] = [
+    "TargetFile",
+    "target_file",
+    "AbsolutePath",
+    "absolute_path",
+    "Path",
+];
+const ANTIGRAVITY_READ_PATH_KEYS: [&str; 5] = [
+    "AbsolutePath",
+    "absolute_path",
+    "Path",
+    "File",
+    "DirectoryPath",
+];
+
+fn first_non_blank_string(record: Option<&Value>, keys: &[&str]) -> Option<String> {
+    let map = record?.as_object()?;
+    for key in keys {
+        if let Some(value) = map.get(*key).and_then(Value::as_str)
+            && !value.trim().is_empty()
+        {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Extracts Antigravity's native command string verbatim, skipping blank aliases.
+pub(crate) fn extract_antigravity_command(
+    raw_input: Option<&Value>,
+    raw_output: Option<&Value>,
+    command: Option<&str>,
+) -> Option<String> {
+    first_non_blank_string(raw_input, &ANTIGRAVITY_COMMAND_INPUT_KEYS)
+        .or_else(|| first_non_blank_string(raw_output, &ANTIGRAVITY_COMMAND_OUTPUT_KEYS))
+        .or_else(|| command.filter(|c| !c.trim().is_empty()).map(str::to_owned))
+}
+
+/// `antigravityApprovalPresentation`: surfaces Antigravity's native command and file-path fields
+/// in approval cards without truncation.
+pub(crate) fn approval_presentation(
+    params: &Value,
+    kind: Option<&str>,
+    tracked: Option<&crate::tools::ToolState>,
+) -> Option<crate::flavor::ApprovalPresentation> {
+    if params["subject"]["type"].as_str() == Some("command")
+        && params["subject"]["command"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    let tool_call = &params["toolCall"];
+    let request_command =
+        extract_antigravity_command(tool_call.get("rawInput"), tool_call.get("rawOutput"), None);
+    let request_has_explicit_raw_input = tool_call
+        .get("rawInput")
+        .is_some_and(|v| !v.is_null() && !v.as_object().is_some_and(serde_json::Map::is_empty));
+    let tracked_command = tracked.and_then(|t| {
+        if matches!(t.status.as_deref(), Some("completed" | "failed")) {
+            return None;
+        }
+        extract_antigravity_command(
+            t.data.get("rawInput"),
+            t.data.get("rawOutput"),
+            t.command.as_deref(),
+        )
+    });
+    let command = if request_command.is_none() && !request_has_explicit_raw_input {
+        tracked_command
+    } else {
+        request_command
+    };
+    if let Some(command) = command {
+        return Some(crate::flavor::ApprovalPresentation {
+            request_kind: None,
+            prompt: Some(command),
+        });
+    }
+    if matches!(kind, Some("edit" | "delete" | "move"))
+        && crate::tools::extract_permission_file_paths(tool_call).is_empty()
+        && let Some(path) =
+            first_non_blank_string(tool_call.get("rawInput"), &ANTIGRAVITY_EDIT_PATH_KEYS)
+    {
+        return Some(crate::flavor::ApprovalPresentation {
+            request_kind: None,
+            prompt: Some(path),
+        });
+    }
+    if kind == Some("read")
+        && crate::tools::extract_permission_file_paths(tool_call).is_empty()
+        && let Some(path) =
+            first_non_blank_string(tool_call.get("rawInput"), &ANTIGRAVITY_READ_PATH_KEYS)
+    {
+        return Some(crate::flavor::ApprovalPresentation {
+            request_kind: None,
+            prompt: Some(format!("Read {path}")),
+        });
+    }
+    None
+}
 
 /// `withoutT3McpToolSummary`: agy adds its own `toolSummary` to MCP call arguments. `/mcp`
 /// keeps results under the arguments it received, so Conn calls drop it before they match;
@@ -1689,12 +1805,21 @@ pub(crate) fn apply_catalog(models: &mut [Value], catalog: Option<&Catalog>) {
     let Some(requested) = catalog.and_then(|c| c.default_model.as_deref()) else {
         return;
     };
-    if !models.iter().any(|m| m["slug"] == requested) {
+    let listed: Vec<String> = models
+        .iter()
+        .filter_map(|m| m["slug"].as_str().map(str::to_owned))
+        .collect();
+    // The manifest default can be a runtime 1.3 ID; it marks the listed model it belongs to.
+    let target = if listed.iter().any(|s| s == requested) {
+        requested.to_owned()
+    } else if let Some(family) = legacy_family(&listed, requested) {
+        family
+    } else {
         return;
-    }
+    };
     let Some(previous) = models
         .iter()
-        .find(|m| m["isDefault"] == true && m["slug"] != requested)
+        .find(|m| m["isDefault"] == true && m["slug"] != target.as_str())
         .cloned()
     else {
         return;
@@ -1707,7 +1832,7 @@ pub(crate) fn apply_catalog(models: &mut [Value], catalog: Option<&Catalog>) {
         if fields.get("slug") == previous.get("slug") {
             fields.remove("isDefault");
             fields.remove("aliases");
-        } else if fields.get("slug").and_then(Value::as_str) == Some(requested) {
+        } else if fields.get("slug").and_then(Value::as_str) == Some(target.as_str()) {
             let mut aliases = fields
                 .get("aliases")
                 .and_then(Value::as_array)
@@ -1971,11 +2096,38 @@ pub(crate) fn auth_required(settings: &AntigravitySettings, previous: &Observed)
     }
 }
 
+/// `mergeLiveThinkingConfig`: live session observations record `thought_level` options for
+/// unobserved models without `currentValue` (so a thread's user-chosen level never becomes the
+/// model's default), and preserve an already-cached default while the agent still offers it.
+fn merge_live_thinking_config(existing: Option<&Value>, next: Option<Value>) -> Option<Value> {
+    let mut next = next?;
+    if let Some(prev_val) = existing
+        .and_then(|e| e["currentValue"].as_str())
+        .and_then(choice_id)
+    {
+        let still_offered = flatten_choices(&next["options"])
+            .into_iter()
+            .filter_map(|c| c["value"].as_str().and_then(choice_id))
+            .any(|v| v == prev_val);
+        if still_offered && let Some(obj) = next.as_object_mut() {
+            obj.insert("currentValue".into(), json!(prev_val));
+        }
+        return Some(next);
+    }
+    if let Some(obj) = next.as_object_mut() {
+        obj.remove("currentValue");
+    }
+    Some(next)
+}
+
 /// `observeThinkingLevels`: the thinking option the selected model reports. Levels stay until
 /// sign-out, also for a model the agent no longer lists, as T3 keeps them.
+/// When `authoritative` is false (live session updates), `currentValue` is stripped for
+/// previously unobserved models and cached defaults are preserved.
 fn observe_thinking_levels(
     levels: &mut std::collections::BTreeMap<String, Option<Value>>,
     options: &Value,
+    authoritative: bool,
 ) {
     let model = options.as_array().and_then(|options| {
         options
@@ -1986,15 +2138,28 @@ fn observe_thinking_levels(
         && model["type"] == "select"
         && let Some(current) = model["currentValue"].as_str().filter(|c| !c.is_empty())
     {
-        levels.insert(current.to_owned(), thinking_config(options).cloned());
+        let next = thinking_config(options).cloned();
+        let merged = if authoritative {
+            next
+        } else {
+            let existing = levels.get(current).and_then(Option::as_ref);
+            merge_live_thinking_config(existing, next)
+        };
+        levels.insert(current.to_owned(), merged);
     }
 }
 
 /// `onConfigOptionsUpdated`: the selected model's thinking levels are recorded, and the
 /// models are listed again while the account is signed in.
-pub(crate) fn config_options_updated(previous: &Observed, options: &Value) -> Observed {
+/// `authoritative` is true for catalog refresh probes (`cwd` is `None`) and false for live
+/// thread sessions (which strip `currentValue` so a thread's choice never overwrites defaults).
+pub(crate) fn config_options_updated(
+    previous: &Observed,
+    options: &Value,
+    authoritative: bool,
+) -> Observed {
     let mut next = previous.clone();
-    observe_thinking_levels(&mut next.thinking_levels, options);
+    observe_thinking_levels(&mut next.thinking_levels, options, authoritative);
     if next.authenticated {
         next.models =
             models_from_session(&json!({"configOptions": options}), &next.thinking_levels);
@@ -2151,7 +2316,7 @@ pub(crate) fn session_started(
         .filter(|v| !v.is_empty())
         .map(str::to_owned);
     let mut thinking_levels = previous.thinking_levels.clone();
-    observe_thinking_levels(&mut thinking_levels, &setup["configOptions"]);
+    observe_thinking_levels(&mut thinking_levels, &setup["configOptions"], true);
     Observed {
         installed: true,
         version: previous.version.clone().or(session_version),
@@ -2251,13 +2416,12 @@ pub(crate) fn models_from_session(
             base.clone()
         };
         names.insert(base);
-        let capabilities = if current.as_deref() == Some(value.as_str()) {
-            thinking_capabilities(current_thinking, true)
-        } else {
-            match thinking_levels.get(&value) {
-                Some(observed) => thinking_capabilities(observed.as_ref(), true),
-                None => thinking_capabilities(current_thinking, false),
+        let capabilities = match thinking_levels.get(&value) {
+            Some(observed) => thinking_capabilities(observed.as_ref(), true),
+            None if current.as_deref() == Some(value.as_str()) => {
+                thinking_capabilities(current_thinking, true)
             }
+            None => thinking_capabilities(current_thinking, false),
         };
         let mut model = json!({
             "slug": value,
@@ -2743,7 +2907,7 @@ mod tests {
         );
         assert_eq!(
             model_switch(&s, "", Some("gemini-3.8-flash-high")),
-            Ok(Some(("model".into(), "gemini-3.8-flash-high".into())))
+            Ok(Some(("model".into(), "gemini-3.8-flash".into())))
         );
         assert_eq!(model_switch(&s, "", Some("gemini-9")), Ok(None));
     }
@@ -3128,7 +3292,7 @@ mod tests {
             Some("/workspace"),
             "2026-11-23T00:00:03.000Z",
         );
-        let after = config_options_updated(&after, &setup()["configOptions"]);
+        let after = config_options_updated(&after, &setup()["configOptions"], true);
         assert_eq!(workspace_commands(&after, "/workspace"), Value::Null);
         assert!(after.models.is_empty());
         // A health check keeps it signed out and starts no session.
@@ -3165,7 +3329,7 @@ mod tests {
             .thinking_levels
             .insert("gemini-retired".into(), None);
         let options = &setup()["configOptions"];
-        let next = config_options_updated(&previous, options);
+        let next = config_options_updated(&previous, options, true);
         assert!(next.thinking_levels.contains_key("gemini-retired"));
         let started = session_started(&previous, &json!({}), &setup(), None);
         assert!(started.thinking_levels.contains_key("gemini-retired"));
@@ -3339,5 +3503,148 @@ mod tests {
             log,
             "one log per process"
         );
+    }
+
+    #[test]
+    fn default_model_resolves_legacy_manifest_id_to_listed_family() {
+        let setup = json!({
+            "configOptions": [{
+                "id": "model",
+                "type": "select",
+                "currentValue": "gemini-4-carbon",
+                "options": [
+                    {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+                    {"value": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"}
+                ]
+            }]
+        });
+        // Default alias resolves runtime 1.3 manifest ID to its listed family, never sending the 1.3 ID.
+        assert_eq!(
+            model_switch(&setup, DEFAULT_MODEL, Some("gemini-3.8-flash-high")).unwrap(),
+            Some(("model".into(), "gemini-3.8-flash".into()))
+        );
+        // An explicitly saved 1.3 ID still passes through unchanged.
+        assert_eq!(
+            model_switch(&setup, "gemini-3.8-flash-high", None).unwrap(),
+            Some(("model".into(), "gemini-3.8-flash-high".into()))
+        );
+
+        // apply_catalog marks the listed family as default and moves the alias.
+        let mut models = models_from_session(&setup, &Default::default());
+        let catalog = Catalog {
+            default_model: Some("gemini-3.8-flash-high".into()),
+            models: Vec::new(),
+        };
+        apply_catalog(&mut models, Some(&catalog));
+        let flash = models
+            .iter()
+            .find(|m| m["slug"] == "gemini-3.8-flash")
+            .unwrap();
+        assert_eq!(flash["isDefault"], json!(true));
+        assert_eq!(flash["aliases"], json!([DEFAULT_MODEL]));
+        let carbon = models
+            .iter()
+            .find(|m| m["slug"] == "gemini-4-carbon")
+            .unwrap();
+        assert!(carbon.get("isDefault").is_none());
+    }
+
+    #[test]
+    fn live_thinking_level_observation_strips_current_value_and_preserves_cached_default() {
+        let base_options = json!([
+            {
+                "id": "model",
+                "type": "select",
+                "currentValue": "gemini-a",
+                "options": [
+                    {"value": "gemini-a", "name": "Gemini A"},
+                    {"value": "gemini-b", "name": "Gemini B"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "name": "Thinking Level",
+                "type": "select",
+                "currentValue": "medium",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]
+            }
+        ]);
+        let started = session_started(
+            &Observed::default(),
+            &json!({"agentInfo": {"version": "1.5.0"}}),
+            &json!({"configOptions": base_options}),
+            None,
+        );
+        // Live session on unobserved gemini-b with user-chosen "high" learns options without currentValue.
+        let live_b = json!([
+            {
+                "id": "model",
+                "type": "select",
+                "currentValue": "gemini-b",
+                "options": [
+                    {"value": "gemini-a", "name": "Gemini A"},
+                    {"value": "gemini-b", "name": "Gemini B"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "name": "Thinking Level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]
+            }
+        ]);
+        let after_b = config_options_updated(&started, &live_b, false);
+        let model_b = after_b
+            .models
+            .iter()
+            .find(|m| m["slug"] == "gemini-b")
+            .unwrap();
+        let desc_b = &model_b["capabilities"]["optionDescriptors"][0];
+        assert_eq!(desc_b["id"], "thought_level");
+        assert!(desc_b.get("currentValue").is_none());
+
+        // Live session on already-cached gemini-a with user-chosen "high" preserves cached default "medium".
+        let live_a = json!([
+            {
+                "id": "model",
+                "type": "select",
+                "currentValue": "gemini-a",
+                "options": [
+                    {"value": "gemini-a", "name": "Gemini A"},
+                    {"value": "gemini-b", "name": "Gemini B"}
+                ]
+            },
+            {
+                "id": "thought_level",
+                "category": "thought_level",
+                "name": "Thinking Level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [
+                    {"value": "low", "name": "Low"},
+                    {"value": "medium", "name": "Medium"},
+                    {"value": "high", "name": "High"}
+                ]
+            }
+        ]);
+        let after_a = config_options_updated(&after_b, &live_a, false);
+        let model_a = after_a
+            .models
+            .iter()
+            .find(|m| m["slug"] == "gemini-a")
+            .unwrap();
+        let desc_a = &model_a["capabilities"]["optionDescriptors"][0];
+        assert_eq!(desc_a["currentValue"], "medium");
     }
 }

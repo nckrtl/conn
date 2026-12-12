@@ -76,6 +76,17 @@ impl std::fmt::Debug for SessionSetup {
     }
 }
 
+pub(crate) type ApprovalPresentationFn =
+    fn(&Value, Option<&str>, Option<&ToolState>) -> Option<ApprovalPresentation>;
+
+/// `AcpApprovalPresentation`: overrides card kind or prompt from vendor-specific permission
+/// fields without altering policy grants.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct ApprovalPresentation {
+    pub request_kind: Option<&'static str>,
+    pub prompt: Option<String>,
+}
+
 pub struct Flavor {
     /// `ProviderDriverKind`.
     pub driver: &'static str,
@@ -103,6 +114,9 @@ pub struct Flavor {
     pub(crate) completion: Completion,
     /// `approvalOptions`: the decisions a permission request offers.
     pub(crate) approval_options: fn(&[(String, String)]) -> Value,
+    /// `approvalPresentation`: overrides card kind or prompt from vendor-specific permission
+    /// fields without altering policy grants.
+    pub(crate) approval_presentation: Option<ApprovalPresentationFn>,
     /// `promptFailure`: the `ProviderFailure` for a failed prompt (message, code).
     pub(crate) prompt_failure: fn(&str, Option<i64>) -> Value,
     /// Standalone final assistant message the CLI emits when a failed prompt returns `end_turn`.
@@ -416,6 +430,7 @@ pub static GROK: Flavor = Flavor {
     stop: StopStyle::KillProcessGroup,
     completion: Completion::XAiPromptComplete,
     approval_options: grok_approval_options,
+    approval_presentation: None,
     prompt_failure: grok_prompt_failure,
     terminal_warning: None,
     permission_override: grok_permission_override,

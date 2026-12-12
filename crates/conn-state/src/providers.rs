@@ -307,6 +307,8 @@ pub struct ModelOption {
     pub slug: String,
     pub name: String,
     pub short_name: Option<String>,
+    /// Advertised model aliases (e.g. `antigravity-default`).
+    pub aliases: Vec<String>,
     pub sub_provider: Option<String>,
     pub is_default: bool,
     pub is_legacy: bool,
@@ -1279,7 +1281,7 @@ impl ModelCatalog {
             .or_else(|| self.providers.iter().flat_map(|p| p.models.iter()).next())
     }
 
-    /// Looks up a model by `(instance_id, slug)` or by `slug` / short alias alone.
+    /// Looks up a model by `(instance_id, slug)`, advertised alias, or short alias alone.
     #[must_use]
     pub fn find_model(&self, instance_id: Option<&str>, model_slug: &str) -> Option<&ModelOption> {
         let exact = |m: &&ModelOption| m.slug == model_slug || m.name == model_slug;
@@ -1289,11 +1291,26 @@ impl ModelCatalog {
         {
             return Some(found);
         }
+        let advertised_alias = |m: &&ModelOption| m.aliases.iter().any(|a| a == model_slug);
+        if let Some(id) = instance_id
+            && let Some(group) = self.providers.iter().find(|p| p.instance_id == id)
+            && let Some(found) = group.models.iter().find(advertised_alias)
+        {
+            return Some(found);
+        }
         if let Some(found) = self
             .providers
             .iter()
             .flat_map(|p| p.models.iter())
             .find(exact)
+        {
+            return Some(found);
+        }
+        if let Some(found) = self
+            .providers
+            .iter()
+            .flat_map(|p| p.models.iter())
+            .find(advertised_alias)
         {
             return Some(found);
         }
@@ -1438,6 +1455,7 @@ fn model_option_from_contract(
         slug: model.slug.clone(),
         name: model.name.clone(),
         short_name: model.short_name.clone(),
+        aliases: model.aliases.clone().unwrap_or_default(),
         sub_provider: model.sub_provider.clone(),
         is_default: model.is_default.unwrap_or(false),
         is_legacy: model.is_legacy.unwrap_or(false),
@@ -2237,6 +2255,50 @@ mod live_tests {
     }
 
     #[test]
+    fn find_model_resolves_advertised_antigravity_default_alias() {
+        let mut state = loaded();
+        let mut antigravity = provider_json("antigravity");
+        antigravity["enabled"] = json!(true);
+        antigravity["installed"] = json!(true);
+        antigravity["status"] = json!("ready");
+        antigravity["models"] = json!([
+            {
+                "slug": "gemini-3.8-flash",
+                "name": "Gemini 3.8 Flash",
+                "isCustom": false,
+                "isDefault": true,
+                "aliases": [ANTIGRAVITY_DEFAULT_MODEL],
+                "capabilities": null
+            },
+            {
+                "slug": "gemini-4-carbon",
+                "name": "Gemini 4 Carbon",
+                "isCustom": false,
+                "capabilities": null
+            }
+        ]);
+        let mut settings = snapshot_json()["config"]["settings"].clone();
+        settings["providerInstances"]["antigravity"] =
+            json!({ "driver": "antigravity", "enabled": true });
+        state.apply(event(json!({
+            "version": 1,
+            "type": "settingsUpdated",
+            "payload": { "settings": settings }
+        })));
+        state.apply(event(json!({
+            "version": 1,
+            "type": "providerStatuses",
+            "payload": { "providers": [provider_json("codex"), antigravity] }
+        })));
+        let found = state
+            .catalog()
+            .find_model(Some("antigravity"), ANTIGRAVITY_DEFAULT_MODEL)
+            .expect("alias should resolve to default model");
+        assert_eq!(found.slug, "gemini-3.8-flash");
+        assert!(found.is_default);
+    }
+
+    #[test]
     fn provider_statuses_bring_antigravity_models_after_its_first_session() {
         let mut state = loaded();
         assert!(
@@ -2913,6 +2975,7 @@ mod tests {
             slug: name.to_ascii_lowercase(),
             name: name.to_owned(),
             short_name: None,
+            aliases: Vec::new(),
             sub_provider: None,
             is_default: false,
             is_legacy: false,

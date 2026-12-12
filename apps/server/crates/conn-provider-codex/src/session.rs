@@ -2785,14 +2785,56 @@ impl Session for CodexSession {
                 Value::Array(items) => steer_input.extend(items),
                 other => steer_input.push(other),
             }
-            inner
+            // Register before sending: Codex can record the steer before it answers the request.
+            let client_user_message_id = input.message.message_id.as_str().to_owned();
+            let (pending_steers, pending_event, events) = {
+                let mut state = inner.lock();
+                let registered = state.mapper.register_pending_steer(
+                    &turn,
+                    input.thread_id.as_str(),
+                    input.run_id.as_str(),
+                    &client_user_message_id,
+                );
+                let (steers, event) = match registered {
+                    Some((steers, event)) => (Some(steers), Some(event)),
+                    None => (None, None),
+                };
+                (steers, event, state.events.clone())
+            };
+            if let (Some(events), Some(event)) = (&events, pending_event) {
+                let _ = events.send(event).await;
+            }
+            let steer_result = inner
                 .server
                 .request(
                     "turn/steer",
-                    json!({"expectedTurnId": turn, "input": steer_input, "threadId": thread}),
+                    json!({
+                        "clientUserMessageId": client_user_message_id,
+                        "expectedTurnId": turn,
+                        "input": steer_input,
+                        "threadId": thread,
+                    }),
                 )
                 .await
-                .map_err(call_failed("steer_turn"))?;
+                .map_err(call_failed("steer_turn"));
+            if let Err(err) = steer_result {
+                // A steer Codex did not take is not waiting to be read; the caller handles it.
+                let removed = pending_steers
+                    .as_ref()
+                    .and_then(|steers| crate::lock(steers).remove(&client_user_message_id));
+                if let (Some(events), Some(steer)) = (&events, removed) {
+                    let _ = events
+                        .send(ProviderEvent::SteerUpdated {
+                            thread_id: steer.thread_id.into(),
+                            run_id: steer.run_id.into(),
+                            message_id: steer.message_id.into(),
+                            status: conn_provider::SteerStatus::Completed,
+                            at_prompt_start: None,
+                        })
+                        .await;
+                }
+                return Err(err);
+            }
             if !unsent.is_empty() {
                 let mut state = inner.lock();
                 if !state

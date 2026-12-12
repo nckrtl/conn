@@ -985,6 +985,7 @@ impl<E: Env> Mapper<E> {
         let turn = Turn {
             prompt_pending: false,
             prompt_dropped: false,
+            pending_steers: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             thread_id: sub.child_thread_id.clone(),
             run_id: None,
             run_ordinal: parent.run_ordinal,

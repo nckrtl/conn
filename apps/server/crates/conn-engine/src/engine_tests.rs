@@ -11122,7 +11122,9 @@ async fn engine_on_jump_clock(name: &str, first: &str) -> (TempDb, SqliteEngine,
         title: "Project".into(),
         workspace_root: ROOT.into(),
     }];
-    config.providers = vec![Arc::new(FakeProvider::new("claudeAgent"))];
+    config.providers = vec![Arc::new(
+        FakeProvider::new("claudeAgent").with_background_tasks_end_with_process(false),
+    )];
     config.clock = clock.clone();
     config.idle_session = crate::IdleTimeout::After(Duration::from_secs(30 * 60));
     config.idle_max_hold = Duration::from_secs(4 * 60 * 60);
@@ -11553,7 +11555,8 @@ async fn a_continuation_request_runs_a_provider_turn_after_the_run() {
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn background_work_holds_an_idle_session_up_to_the_limit() {
     let db = TempDb::new("idle-hold");
-    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+    let provider =
+        Arc::new(FakeProvider::new("claudeAgent").with_background_tasks_end_with_process(false));
     let mut config = EngineConfig::new(db.path());
     config.projects = vec![ProjectConfig {
         title: "Project".into(),
@@ -11578,13 +11581,55 @@ async fn background_work_holds_an_idle_session_up_to_the_limit() {
     );
 }
 
+/// Process-bound background work (e.g. Claude background tasks / `/loop`) is not killed when
+/// `idle_max_hold` elapses, and releases normally once that work ends (T3 #49438).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn process_bound_background_work_spares_session_past_idle_max_hold() {
+    let db = TempDb::new("idle-hold-process-bound");
+    let provider =
+        Arc::new(FakeProvider::new("claudeAgent").with_background_tasks_end_with_process(true));
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![provider.clone()];
+    config.clock = paused_clock();
+    config.idle_session = crate::IdleTimeout::After(Duration::from_secs(60));
+    config.idle_max_hold = Duration::from_secs(600);
+    let engine = SqliteEngine::open(config).unwrap();
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "background-task")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert_eq!(
+        engine.inner().live_count(),
+        1,
+        "process-bound background work is spared past idle_max_hold"
+    );
+
+    provider.finish_background.notify_waiters();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::sleep(Duration::from_secs(15 * 60 + 1)).await;
+    engine.release_idle_sessions().await;
+    assert_eq!(
+        engine.inner().live_count(),
+        0,
+        "session releases normally once background work finishes"
+    );
+}
+
 /// `background_work.updated` (pending) holds an idle session as the provider's own probe does,
 /// and the shell row lists the still-running background command as T3's
 /// `derivePendingBackgroundWork` does: `/mcp` and the client read it there.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn reported_background_work_holds_the_session_and_shows_in_the_shell() {
     let db = TempDb::new("bg-reported");
-    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+    let provider =
+        Arc::new(FakeProvider::new("claudeAgent").with_background_tasks_end_with_process(false));
     let mut config = EngineConfig::new(db.path());
     config.projects = vec![ProjectConfig {
         title: "Project".into(),
@@ -18646,5 +18691,199 @@ async fn idle_sweep_keeps_a_session_that_started_work_while_another_closed() {
             .unwrap()
             .iter()
             .any(|r| r["id"] == run && r["status"] == "running")
+    );
+}
+
+/// Server-created PR watch wakes steer into an active running goal turn instead of queuing
+/// behind it, while non-goal turns still queue (T3 #50303).
+#[tokio::test]
+async fn pr_watch_wake_steers_into_active_running_goal_and_queues_without_goal() {
+    for (label, with_goal) in [("active-goal", true), ("no-goal", false)] {
+        let db = TempDb::new(&format!("pr-watch-goal-{label}"));
+        let provider = Arc::new(FakeProvider::new("claudeAgent"));
+        let mut config = EngineConfig::new(db.path());
+        config.projects = vec![ProjectConfig {
+            title: "Project".into(),
+            workspace_root: ROOT.into(),
+        }];
+        config.providers = vec![provider.clone()];
+        let engine = SqliteEngine::open(config).unwrap();
+        dispatch(&engine, create("t1", "c1")).await;
+        dispatch(
+            &engine,
+            message("t1", "c2", if with_goal { "/goal hang" } else { "hang" }),
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let p = projection(&engine, "t1").await;
+                if p["providerTurns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["status"] == "running")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if with_goal {
+            // Mark the provider thread's native goal active, as the provider runtime does.
+            let proj = projection(&engine, "t1").await;
+            let pt_id = proj["runs"][0]["providerThreadId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            engine
+                .inner()
+                .db(move |store| {
+                    let mut tx = store.tx()?;
+                    let mut pt = tx.entity("t1", "providerThreads", &pt_id)?.unwrap();
+                    pt["goal"] = json!({"status": "active", "prompt": "hang"});
+                    tx.append(crate::store::Draft::new(
+                        "t1",
+                        "provider-thread.updated",
+                        pt,
+                    ))?;
+                    tx.commit(None)
+                })
+                .await
+                .unwrap();
+        }
+        dispatch(
+            &engine,
+            json!({
+                "type": "thread.pull-request.watch",
+                "commandId": "c3",
+                "threadId": "t1",
+                "host": "github.com",
+                "repository": "example/repo",
+                "number": 1,
+                "watching": true,
+                "link": {"url": "https://github.com/example/repo/pull/1", "source": "agent"},
+            }),
+        )
+        .await;
+        let proj = projection(&engine, "t1").await;
+        let watch = proj["thread"]["pullRequests"][0]["watch"].clone();
+        engine
+            .inner()
+            .dispatch_value(json!({
+                "type": "thread.pull-request-watch.sync",
+                "commandId": "c4",
+                "threadId": "t1",
+                "host": "github.com",
+                "repository": "example/repo",
+                "number": 1,
+                "startedAt": watch["startedAt"],
+                "watch": watch,
+                "wake": {
+                    "messageId": "m-pr-wake",
+                    "text": "Pull request checks passed",
+                    "notification": {
+                        "source": {"kind": "monitor"},
+                        "outcome": "updated",
+                        "summary": "Pull request checks passed",
+                    },
+                },
+            }))
+            .await
+            .ok()
+            .expect("sync");
+        let after = projection(&engine, "t1").await;
+        let queued = after["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["status"] == "queued");
+        if with_goal {
+            assert!(
+                !queued,
+                "PR watch wake should steer into active running goal, not queue"
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while provider
+                    .steer_calls
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    < 1
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("PR watch wake should invoke steer_turn on the active goal");
+        } else {
+            assert!(
+                queued,
+                "PR watch wake should queue behind a non-goal active turn"
+            );
+            assert_eq!(
+                provider
+                    .steer_calls
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "PR watch wake should not steer a non-goal turn"
+            );
+        }
+    }
+}
+
+/// A queued user `freshContext: true` send closes the previous busy session instead of detaching
+/// it, so old background work cannot wake outside the new conversation (T3 #51118).
+#[tokio::test]
+async fn queued_fresh_context_send_closes_old_busy_session() {
+    let db = TempDb::new("queued-fresh-closes-busy");
+    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+    let mut config = EngineConfig::new(db.path());
+    config.projects = vec![ProjectConfig {
+        title: "Project".into(),
+        workspace_root: ROOT.into(),
+    }];
+    config.providers = vec![provider.clone()];
+    let engine = SqliteEngine::open(config).unwrap();
+    dispatch(&engine, create("t1", "c1")).await;
+    dispatch(&engine, message("t1", "c2", "background-task")).await;
+    run_to_end(&engine, "t1", "run:t1:1").await;
+
+    // Start a second foreground turn on the same session while the background task is still live.
+    dispatch(&engine, message("t1", "c3", "slow")).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let p = projection(&engine, "t1").await;
+            if p["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == "run:t1:2" && r["status"] == "running")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Queue a user fresh-context send while run 2 is active.
+    let mut fresh = message("t1", "c4", "fresh after busy");
+    fresh["freshContext"] = json!(true);
+    fresh["dispatchMode"] = json!({"type": "queue_after_active"});
+    dispatch(&engine, fresh).await;
+
+    // Wait for run 2 to finish and the queued fresh-context run 3 to complete.
+    run_to_end(&engine, "t1", "run:t1:3").await;
+
+    assert_eq!(
+        provider.closed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "old busy session must be closed when queued freshContext starts"
+    );
+    assert_eq!(
+        provider.sessions.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "freshContext opened a new session"
     );
 }

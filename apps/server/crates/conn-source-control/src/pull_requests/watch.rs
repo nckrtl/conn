@@ -496,6 +496,9 @@ pub fn evaluate(watch: &Value, detail: &Value, remarks: Option<&[Value]>, now: f
     }
     next.insert("checksAwaitedSince".into(), json!(checks_awaited_since));
     next.insert("checksPending".into(), json!(checks_pending));
+    if let Some(until) = watch.get("until").filter(|v| !v.is_null()) {
+        next.insert("until".into(), until.clone());
+    }
     Report {
         changes,
         next: Value::Object(next),
@@ -1030,5 +1033,31 @@ mod tests {
         assert_eq!(snippet("a <!-- hidden --> b"), "a b");
         let long = "x".repeat(300);
         assert_eq!(snippet(&long).encode_utf16().count(), 200);
+    }
+
+    #[test]
+    fn evaluate_preserves_until_merged_across_syncs() {
+        let watch = json!({
+            "startedAt": "2026-04-01T00:00:00.000Z",
+            "headSha": "abc",
+            "failedChecks": [],
+            "passed": false,
+            "passedChecks": [],
+            "conflicting": false,
+            "until": "merged",
+        });
+        let detail = json!({
+            "headSha": "abc",
+            "checks": [{"name": "ci", "status": "completed", "conclusion": "success"}],
+            "requiredChecks": ["ci"],
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "APPROVED",
+            "reviews": [],
+            "reviewThreads": [],
+            "comments": [],
+        });
+        let report = evaluate(&watch, &detail, None, 1_775_000_000_000.0);
+        assert_eq!(report.next["until"], "merged");
+        assert_eq!(report.next["checksPending"], false);
     }
 }

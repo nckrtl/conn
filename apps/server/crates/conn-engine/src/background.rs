@@ -129,7 +129,8 @@ fn pull_request_watch_tasks(pull_requests: &[Value]) -> Vec<Value> {
                 "description": format!("Watching pull request #{number}"),
                 "kind": "monitor",
             });
-            if link.pointer("/watch/checksPending") != Some(&Value::Bool(false))
+            if (link.pointer("/watch/checksPending") != Some(&Value::Bool(false))
+                || link.pointer("/watch/until").and_then(Value::as_str) == Some("merged"))
                 && let Some(task) = task.as_object_mut()
             {
                 task.insert("awaited".into(), json!(true));

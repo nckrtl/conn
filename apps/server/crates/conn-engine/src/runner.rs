@@ -185,9 +185,16 @@ impl LiveThread {
         }
         let mut held = lock(&self.held_since);
         let reported = !lock(&self.state).background_turns.is_empty();
-        if !reported && !self.session.has_pending_background_work() {
+        let pending_runtime = self.session.has_pending_background_work();
+        if !reported && !pending_runtime {
             *held = None;
             return true;
+        }
+        // Closing the process would kill work that ends with it, so only cap pins it would
+        // survive (T3 #49438).
+        if self.background_tasks_end_with_process {
+            held.get_or_insert(now);
+            return false;
         }
         elapsed(*held.get_or_insert(now)) >= max_hold
     }
@@ -1134,7 +1141,11 @@ impl Inner {
             // Adopted or promoted since the session opened: the next turn gets the
             // credential of its new role.
             let role_changed = live.subagent != is_subagent(&context.thread);
-            if (context.fresh || role_changed) && live.has_background_work() {
+            // A busy session left behind by a user's fresh run would wake on its background work
+            // and take turns outside the new conversation, so it ends; its release reports that
+            // work (T3 #51118).
+            let ends_busy_session = context.fresh && context.message["scheduledTaskId"].is_null();
+            if !ends_busy_session && (context.fresh || role_changed) && live.has_background_work() {
                 lock(&self.live).remove(thread_id);
                 lock(&self.detached).push((thread_id.to_owned(), live));
             } else if role_changed

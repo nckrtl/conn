@@ -117,6 +117,8 @@ pub struct FakeProvider {
     pub steer_calls: Arc<AtomicUsize>,
     /// Sessions answer `await_background_tasks`; see [`Self::without_background_wait`].
     background_wait: bool,
+    /// Whether background tasks end with the provider process (`OpenedSession::background_tasks_end_with_process`).
+    background_tasks_end_with_process: bool,
     close_delay: std::time::Duration,
     /// A close ends the running turn as interrupted, as a provider's close can.
     close_interrupts: bool,
@@ -228,6 +230,7 @@ impl FakeProvider {
             capabilities: conn_provider::testing::session_capabilities(),
             process_exit: None,
             finish_background: Arc::default(),
+            background_tasks_end_with_process: true,
             answer_gate: None,
             #[cfg(test)]
             steer_receipt: Arc::default(),
@@ -300,6 +303,12 @@ impl FakeProvider {
     /// `app-server` does while it serves other threads.
     pub fn with_shared_runtime(self) -> Self {
         *crate::lock(&self.closes_as) = Closed::RuntimeShared;
+        self
+    }
+
+    /// Whether background tasks end when the provider process closes.
+    pub fn with_background_tasks_end_with_process(mut self, end_with_process: bool) -> Self {
+        self.background_tasks_end_with_process = end_with_process;
         self
     }
 
@@ -566,7 +575,7 @@ impl Provider for FakeProvider {
                 .map_err(|e| ProviderError::Protocol {
                     detail: e.to_string(),
                 })?,
-                background_tasks_end_with_process: true,
+                background_tasks_end_with_process: self.background_tasks_end_with_process,
                 session: Box::new(FakeSession {
                     #[cfg(test)]
                     goal_stop_check: self.goal_stop_check.clone(),
@@ -1234,12 +1243,17 @@ impl Session for FakeSession {
                     let provider_thread = conn_contract::to_json(&input.provider_thread);
                     started.push(self.roster_update(provider_thread.clone()));
                     // `bg-1` exits when the test says so: the roster reports it gone.
-                    let (roster, events, finish) =
-                        (self.roster.clone(), self.events(), self.finish_background.clone());
+                    let (roster, background, events, finish) = (
+                        self.roster.clone(),
+                        self.background.clone(),
+                        self.events(),
+                        self.finish_background.clone(),
+                    );
                     let instance = self.instance.clone();
                     tokio::spawn(async move {
                         finish.notified().await;
                         crate::lock(&roster).retain(|(id, _)| id != "bg-1");
+                        background.store(false, Ordering::SeqCst);
                         let _ = events.send(roster_event(&roster, &instance, provider_thread)).await;
                     });
                     if text == "background-task" {

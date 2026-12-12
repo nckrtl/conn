@@ -869,4 +869,101 @@ mod tests {
         let checks = decide_watch(&merged, &watch_checks, NOW).expect("switched to checks");
         assert!(checks["pullRequests"][0]["watch"].get("until").is_none());
     }
+
+    #[test]
+    fn watch_until_merged_survives_passing_checks_sync_and_stays_awaited_until_merged() {
+        let thread = json!({"pullRequests": []});
+        let start = json!({
+            "type": "thread.pull-request.watch",
+            "threadId": "t",
+            "commandId": "c1",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "watching": true,
+            "until": "merged",
+            "link": {"url": "https://github.com/o/r/pull/7", "source": "agent"},
+        });
+        let watching = decide_watch(&thread, &start, NOW).expect("watch started");
+        assert_eq!(watching["pullRequests"][0]["watch"]["until"], "merged");
+
+        // Sync with passing checks (`checksPending: false`, `until: "merged"` preserved).
+        let synced_watch = json!({
+            "startedAt": watching["pullRequests"][0]["watch"]["startedAt"],
+            "headSha": "sha1",
+            "failedChecks": [],
+            "passed": true,
+            "passedChecks": ["ci"],
+            "conflicting": false,
+            "checksPending": false,
+            "until": "merged",
+        });
+        let sync_open = json!({
+            "type": "thread.pull-request-watch.sync",
+            "threadId": "t",
+            "commandId": "c2",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "startedAt": watching["pullRequests"][0]["watch"]["startedAt"],
+            "watch": synced_watch,
+            "snapshot": {
+                "state": "open",
+                "title": "PR 7",
+                "headSha": "sha1",
+            },
+        });
+        let after_sync = decide_watch(&watching, &sync_open, NOW).expect("sync applied");
+        assert_eq!(after_sync["pullRequests"][0]["watch"]["until"], "merged");
+        assert_eq!(
+            after_sync["pullRequests"][0]["watch"]["checksPending"],
+            false
+        );
+
+        let prs = after_sync["pullRequests"].as_array().unwrap();
+        let bg = crate::background::derive_pending_background_work(
+            &crate::background::BackgroundInput {
+                has_active_run: false,
+                latest_run: None,
+                provider_threads: &[],
+                active_provider_thread_id: None,
+                turn_items: &[],
+                rolled_back_run_ids: &std::collections::HashSet::new(),
+                pull_requests: prs,
+            },
+        );
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0]["awaited"], true);
+
+        // Once merged, the watch ends and is no longer awaited.
+        let sync_merged = json!({
+            "type": "thread.pull-request-watch.sync",
+            "threadId": "t",
+            "commandId": "c3",
+            "host": "github.com",
+            "repository": "o/r",
+            "number": 7,
+            "startedAt": watching["pullRequests"][0]["watch"]["startedAt"],
+            "watch": null,
+            "snapshot": {
+                "state": "merged",
+                "title": "PR 7",
+                "headSha": "sha1",
+            },
+        });
+        let after_merge = decide_watch(&after_sync, &sync_merged, NOW).expect("merge applied");
+        assert!(after_merge["pullRequests"][0].get("watch").is_none());
+        let bg_after_merge = crate::background::derive_pending_background_work(
+            &crate::background::BackgroundInput {
+                has_active_run: false,
+                latest_run: None,
+                provider_threads: &[],
+                active_provider_thread_id: None,
+                turn_items: &[],
+                rolled_back_run_ids: &std::collections::HashSet::new(),
+                pull_requests: after_merge["pullRequests"].as_array().unwrap(),
+            },
+        );
+        assert!(bg_after_merge.is_empty());
+    }
 }

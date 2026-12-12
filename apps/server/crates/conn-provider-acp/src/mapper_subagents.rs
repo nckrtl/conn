@@ -1099,6 +1099,38 @@ impl<E: Env> Mapper<E> {
         out
     }
 
+    /// Terminalize any carryover subagents that outlived their turn (e.g. on agent exit or
+    /// settled-turn Stop, T3 #49409) instead of silently dropping `self.carryover`.
+    pub(super) fn terminalize_carryover_subagents(&mut self, status: &str, out: &mut Vec<Out>) {
+        let Some(owner) = self.carryover.take() else {
+            return;
+        };
+        let updates: Vec<SubagentUpdate> = owner
+            .subagents
+            .list
+            .iter()
+            .filter(|(_, s)| !subagent_status_is_terminal(s.status()))
+            .map(|(_, s)| SubagentUpdate {
+                native_task_id: s.native_task_id(),
+                prompt: s.task["prompt"].as_str().unwrap_or("").to_owned(),
+                title: s.task["title"].as_str().map(str::to_owned),
+                model: s.task["model"].as_str().map(str::to_owned),
+                status: status.to_owned(),
+                child_session_id: s.child_session_id.clone(),
+                result: s.task["result"].as_str().map(str::to_owned),
+                suppress_normal_tool: true,
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let live = self.turn.replace(*owner);
+        for update in updates {
+            self.emit_subagent(update, out);
+        }
+        self.turn = live;
+    }
+
     /// `extractSubagentEndNotice` in a `user_message_chunk`: an agent may answer without
     /// hydrating the output, so the notice finishes the subagent and the turn can settle.
     pub(super) fn subagent_end_notice(&mut self, text: &str, out: &mut Vec<Out>) {

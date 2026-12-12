@@ -484,6 +484,17 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
     idle(&gates, &script, &events).await;
     // The fixture's scope closes the adapter session at the end (T3 records no call for it).
     if !calls.iter().any(|c| c["method"] == "close") {
+        if session.has_turn().await {
+            let ordinal = calls.iter().filter(|c| c["method"] == "startTurn").count();
+            wait_event(&events, &changed, |events| {
+                events
+                    .iter()
+                    .filter(|e| e["type"] == "turn.terminal")
+                    .count()
+                    == ordinal
+            })
+            .await;
+        }
         session.close().await;
         idle(&gates, &script, &events).await;
     }
@@ -1148,7 +1159,7 @@ async fn antigravity_identifies_as_t3_code_and_refuses_agy_1_5_0() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn antigravity_reports_a_terminal_network_warning_as_a_failed_turn() {
     const WARNING: &str = "⚠ There was a network issue connecting to the server, please try again.";
     for (prefix, suffix, stop, status) in [
@@ -5992,6 +6003,10 @@ async fn antigravity_settled_superseded_replies_never_affect_another_steered_tur
             if first_outcome == "end_turn" {
                 // Successful turns wait briefly for superseded usage before settling partial.
                 tokio::time::advance(Duration::from_secs(2)).await;
+                harness.drain().await;
+            } else if first_outcome == "cancelled" {
+                // Unrequested cancel waits for the 3s exit grace before settling cancelled.
+                tokio::time::advance(Duration::from_secs(3)).await;
                 harness.drain().await;
             }
             if let Some(task) = interrupt {

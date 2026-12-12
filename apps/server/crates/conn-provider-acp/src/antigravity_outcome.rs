@@ -29,6 +29,21 @@ static DURATION_PART: LazyLock<Regex> = LazyLock::new(|| {
 });
 static JSON_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"\{\s*"error"\s*:"#).expect("valid Antigravity error pattern"));
+// Go's HTTP client and Antigravity's stream reader write transport drops without an HTTP status.
+// Protobuf field tags (such as `0x32` = '2') can follow strings directly, so avoid `\b` at the end.
+static STREAM_IDLE_TIMEOUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\brequest failed: stream idle timeout\b").expect("valid Antigravity error pattern")
+});
+static NETWORK_ISSUE_BANNER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"There was a network issue connecting to the server, please try again\.")
+        .expect("valid Antigravity error pattern")
+});
+static TRANSPORT_ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\b(?:stream reading error|request failed: (?:Post|Get) "https?://[^"\n]{1,512}"): [^\n]{0,256}\b(?:unexpected EOF|EOF|connection reset by peer|broken pipe|network is unreachable|no such host|TLS handshake timeout|i/o timeout|context deadline exceeded|connection refused|use of closed network connection)(?:[^A-Za-z_]|$)"#,
+    )
+    .expect("valid Antigravity error pattern")
+});
 
 fn group<'a>(
     text: &'a str,
@@ -121,6 +136,7 @@ fn verification(text: &str) -> Option<Option<String>> {
 pub(crate) fn classify(text: &str, refusal: bool, reached_model: bool, now_ms: u64) -> Failure {
     let status = error_status(text);
     let mut disposition = "reusable";
+    let mut transport_resume = false;
     let mut detail = if refusal || text.contains("reason:QUOTA_EXHAUSTED") {
         json!({"class":"usage_limit","code":status.map(|s|s.2).unwrap_or("QUOTA_EXHAUSTED"),"message":"You have reached your Antigravity quota for this period.","retryable":true})
     } else if INVALID_SIGNATURE.is_match(text) {
@@ -142,6 +158,22 @@ pub(crate) fn classify(text: &str, refusal: bool, reached_model: bool, now_ms: u
         json!({"class":class, "code":conn_provider_support::redact::bounded(code,128),
             "message":conn_provider_support::redact::bounded(message,4096),
             "retryable":limited || (http == 404 && reached_model) || http >= 500})
+    } else if STREAM_IDLE_TIMEOUT.is_match(text)
+        || NETWORK_ISSUE_BANNER.is_match(text)
+        || TRANSPORT_ERROR_LINE.is_match(text)
+    {
+        let stream_idle_timeout = STREAM_IDLE_TIMEOUT.is_match(text);
+        transport_resume = !refusal && reached_model;
+        json!({
+            "class": "transport_error",
+            "code": if stream_idle_timeout { "STREAM_IDLE_TIMEOUT" } else { "NETWORK_ERROR" },
+            "message": if stream_idle_timeout {
+                "Antigravity timed out waiting for a response from the server. Retry this turn."
+            } else {
+                "There was a network issue connecting to Antigravity. Retry this turn."
+            },
+            "retryable": true,
+        })
     } else {
         json!({"class":"provider_error","code":null,"message":"Antigravity stopped this turn because of an error.","retryable":null})
     };
@@ -156,10 +188,11 @@ pub(crate) fn classify(text: &str, refusal: bool, reached_model: bool, now_ms: u
     Failure {
         detail,
         disposition,
-        resume: !refusal
-            && reached_model
-            && status.is_some_and(|s| s.0 == 404)
-            && detail_is_retryable,
+        resume: transport_resume
+            || (!refusal
+                && reached_model
+                && status.is_some_and(|s| s.0 == 404)
+                && detail_is_retryable),
     }
 }
 
@@ -205,5 +238,54 @@ mod tests {
             classify("sensitive native diagnostics", false, false, 0).detail["message"],
             "Antigravity stopped this turn because of an error."
         );
+    }
+
+    #[test]
+    fn classifies_mid_turn_network_transport_drops_as_retryable_and_resumable() {
+        let network_errors = [
+            "There was a network issue connecting to the server, please try again.\u{0012}agent executor error: generating and executing: request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF",
+            "API error (attempt 1): request failed: Post \"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse\": EOF2&419c72e6-5854-4d01-8691-a181bc37a8e0-1",
+            "API error (attempt 1): stream reading error: unexpected EOF2'778b0295-6b4e-4b03-b65f-932f3d10dc43-72",
+        ];
+        for text in network_errors {
+            let after_model = classify(text, false, true, 0);
+            assert_eq!(after_model.disposition, "reusable");
+            assert_eq!(after_model.detail["class"], "transport_error");
+            assert_eq!(after_model.detail["code"], "NETWORK_ERROR");
+            assert_eq!(
+                after_model.detail["message"],
+                "There was a network issue connecting to Antigravity. Retry this turn."
+            );
+            assert_eq!(after_model.detail["retryable"], true);
+            assert!(after_model.resume);
+
+            let before_model = classify(text, false, false, 0);
+            assert_eq!(before_model.detail["class"], "transport_error");
+            assert_eq!(before_model.detail["code"], "NETWORK_ERROR");
+            assert_eq!(before_model.detail["retryable"], true);
+            assert!(!before_model.resume);
+        }
+
+        let idle_timeout = classify(
+            "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded2(5a73b415-4a99-488e-8134-6f9bbc556d6f-213",
+            false,
+            true,
+            0,
+        );
+        assert_eq!(idle_timeout.disposition, "reusable");
+        assert_eq!(idle_timeout.detail["class"], "transport_error");
+        assert_eq!(idle_timeout.detail["code"], "STREAM_IDLE_TIMEOUT");
+        assert_eq!(
+            idle_timeout.detail["message"],
+            "Antigravity timed out waiting for a response from the server. Retry this turn."
+        );
+        assert_eq!(idle_timeout.detail["retryable"], true);
+        assert!(idle_timeout.resume);
+
+        let unknown = classify("unexpected planner state transition", false, true, 0);
+        assert_eq!(unknown.detail["class"], "provider_error");
+        assert!(unknown.detail["code"].is_null());
+        assert!(unknown.detail["retryable"].is_null());
+        assert!(!unknown.resume);
     }
 }

@@ -871,7 +871,7 @@ impl<E: Env> Mapper<E> {
     /// Released commands die with the session, so their still-open rows fail first.
     pub(crate) fn close_background(&mut self) -> Vec<Out> {
         let mut out = Vec::new();
-        self.fail_released_tools(&mut out);
+        self.end_released_tools("failed", &mut out);
         self.bg.closed = true;
         self.bg.reports.clear();
         self.bg.offered_reports.clear();
@@ -1562,8 +1562,8 @@ impl<E: Env> Mapper<E> {
             .is_some_and(open)
     }
 
-    /// `failReleasedTools`: released commands die with their agent; fail any still-open rows.
-    pub(super) fn fail_released_tools(&mut self, out: &mut Vec<Out>) {
+    /// `endReleasedTools`: released commands die with their agent; end any still-open rows.
+    pub(super) fn end_released_tools(&mut self, terminal_status: &str, out: &mut Vec<Out>) {
         let detached: Vec<(String, u64)> = self.bg.detached_unawaited.drain(..).collect();
         for (tool_call_id, seq) in detached {
             self.with_detached(seq, |m| {
@@ -1573,7 +1573,7 @@ impl<E: Env> Mapper<E> {
                     .and_then(|turn| turn.tools.get(&tool_call_id))
                     .cloned();
                 if let Some(tool) = tool.filter(open) {
-                    m.tool_updated(tool, Some("failed"), out);
+                    m.tool_updated(tool, Some(terminal_status), out);
                 }
             });
         }
@@ -1592,7 +1592,7 @@ impl<E: Env> Mapper<E> {
             })
             .unwrap_or_default();
         for tool in active_tools {
-            self.tool_updated(tool, Some("failed"), out);
+            self.tool_updated(tool, Some(terminal_status), out);
         }
     }
 

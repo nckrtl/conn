@@ -297,6 +297,15 @@ impl EngineHost for Host {
         Box::pin(async move { restore_thread_worktree(&self.environment, &worktree).await })
     }
 
+    fn has_listening_agent_server(&self, thread_id: &str) -> BoxFuture<'_, bool> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            let scanner =
+                crate::local_servers::LocalServers::new(Arc::new(Vec::new), Arc::new(|| false));
+            scanner.has_agent_server_for_thread(&thread_id).await
+        })
+    }
+
     fn refresh_settings(&self) -> BoxFuture<'_, ()> {
         Box::pin(crate::settings::refresh(&self.environment))
     }

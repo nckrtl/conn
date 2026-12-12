@@ -1122,7 +1122,32 @@ impl Inner {
                     "Stop the active background work before recovering the conversation.".into(),
                 ));
             }
-            self.close_session(thread_id).await;
+            // T3 #51292: if portable rollback already opened a fresh native session on the live
+            // connection, keep that live session open so agent-started dev servers survive the
+            // resumed turn while still injecting the kept-history handoff.
+            let reuse_rolled_back_live = old_pt.as_ref().is_some_and(|pt| {
+                pt["nativeMetadata"]["connRestoreKeptHistory"] == true
+                    && pt["nativeThreadRef"]["nativeId"]
+                        .as_str()
+                        .is_some_and(|fresh_id| {
+                            !fresh_id.is_empty()
+                                && self.live_thread(thread_id).is_some_and(|live| {
+                                    lock(&live.state)
+                                        .provider_thread
+                                        .as_ref()
+                                        .and_then(|live_pt| live_pt.native_thread_ref.as_ref())
+                                        .is_some_and(|r| r.native_id.as_deref() == Some(fresh_id))
+                                })
+                        })
+            });
+            if reuse_rolled_back_live {
+                if let Some(live) = self.live_thread(thread_id) {
+                    lock(&live.state).provider_thread = None;
+                    *lock(&live.loaded_key) = None;
+                }
+            } else {
+                self.close_session(thread_id).await;
+            }
             let (tid, rid) = (thread_id.to_owned(), run_id.to_owned());
             let old_pt_for_item = old_pt.clone();
             let (handoff, turn_item) = self
@@ -3828,6 +3853,11 @@ impl Inner {
             .map(|(id, live)| (id.clone(), Arc::downgrade(live)))
             .collect();
         for (thread_id, observed) in idle_threads {
+            if let Some(host) = &self.host
+                && host.has_listening_agent_server(&thread_id).await
+            {
+                continue;
+            }
             let live = {
                 let mut sessions = lock(&self.live);
                 if sessions.get(&thread_id).is_some_and(|live| {
@@ -3844,14 +3874,32 @@ impl Inner {
                 self.release(&thread_id, live, self.now_ms()).await;
             }
         }
-        let idle_detached: Vec<(String, Arc<LiveThread>)> = lock(&self.detached)
-            .extract_if(.., |(_, live)| {
-                live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold)
-            })
+        let idle_detached_candidates: Vec<_> = lock(&self.detached)
+            .iter()
+            .filter(|(_, live)| live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold))
+            .map(|(id, live)| (id.clone(), Arc::downgrade(live)))
             .collect();
-        for (thread_id, live) in idle_detached {
-            let released_at = self.now_ms();
-            self.release(&thread_id, live, released_at).await;
+        for (thread_id, observed) in idle_detached_candidates {
+            if let Some(host) = &self.host
+                && host.has_listening_agent_server(&thread_id).await
+            {
+                continue;
+            }
+            let live = {
+                let mut detached = lock(&self.detached);
+                detached
+                    .iter()
+                    .position(|(id, live)| {
+                        id == &thread_id
+                            && observed.ptr_eq(&Arc::downgrade(live))
+                            && live.idle_for(self.clock.now_millis(), idle, self.idle_max_hold)
+                    })
+                    .map(|pos| detached.remove(pos).1)
+            };
+            if let Some(live) = live {
+                let released_at = self.now_ms();
+                self.release(&thread_id, live, released_at).await;
+            }
         }
     }
 

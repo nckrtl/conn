@@ -135,11 +135,37 @@ struct RunningCommand {
     process_id: Option<String>,
 }
 
+/// A steer Codex acknowledged (or was just sent) but has not yet recorded as a `userMessage`.
+#[derive(Clone, Debug)]
+pub struct PendingSteer {
+    pub thread_id: String,
+    pub run_id: String,
+    pub message_id: String,
+}
+
+pub type PendingSteers = std::sync::Arc<std::sync::Mutex<HashMap<String, PendingSteer>>>;
+
+/// Marks a pending steer recorded when Codex echoes its `clientId` on a `userMessage` item.
+fn mark_steer_recorded(turn: &mut Turn, client_id: Option<&str>, out: &mut Vec<Out>) {
+    let Some(steer) = client_id.and_then(|id| crate::lock(&turn.pending_steers).remove(id)) else {
+        return;
+    };
+    out.push(Out::Event(ProviderEvent::SteerUpdated {
+        thread_id: steer.thread_id.into(),
+        run_id: steer.run_id.into(),
+        message_id: steer.message_id.into(),
+        status: conn_provider::SteerStatus::Completed,
+        at_prompt_start: Some(true),
+    }));
+}
+
 /// One registered turn (`ActiveCodexTurnContext`): a root turn the engine started, or a
 /// subagent's turn on its child thread (`subagent` set; no run and no attempt).
 struct Turn {
     prompt_pending: bool,
     prompt_dropped: bool,
+    /// Steers Codex has not yet echoed on a `userMessage` item, keyed by `clientUserMessageId`.
+    pending_steers: PendingSteers,
     thread_id: String,
     run_id: Option<String>,
     run_ordinal: u32,
@@ -735,6 +761,7 @@ impl<E: Env> Mapper<E> {
         Turn {
             prompt_pending: p.has_prompt,
             prompt_dropped: false,
+            pending_steers: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             thread_id: p.thread_id,
             run_id: Some(p.run_id),
             run_ordinal: p.run_ordinal,
@@ -826,6 +853,35 @@ impl<E: Env> Mapper<E> {
                     || t.continues.iter().any(|c| c == provider_turn_id)
             })
             .map(|t| t.native_turn_id.clone())
+    }
+
+    /// Registers a steer before `turn/steer` is sent so an early `userMessage` echo matches.
+    pub fn register_pending_steer(
+        &mut self,
+        native_turn_id: &str,
+        thread_id: &str,
+        run_id: &str,
+        message_id: &str,
+    ) -> Option<(PendingSteers, ProviderEvent)> {
+        let turn = self.turns.get_mut(native_turn_id)?;
+        crate::lock(&turn.pending_steers).insert(
+            message_id.to_owned(),
+            PendingSteer {
+                thread_id: thread_id.to_owned(),
+                run_id: run_id.to_owned(),
+                message_id: message_id.to_owned(),
+            },
+        );
+        Some((
+            std::sync::Arc::clone(&turn.pending_steers),
+            ProviderEvent::SteerUpdated {
+                thread_id: thread_id.into(),
+                run_id: run_id.into(),
+                message_id: message_id.into(),
+                status: conn_provider::SteerStatus::Pending,
+                at_prompt_start: None,
+            },
+        ))
     }
 
     pub fn mark_interrupting(&mut self, native_turn_id: &str) {
@@ -1478,6 +1534,7 @@ impl<E: Env> Mapper<E> {
             }
             "userMessage" => {
                 turn.prompt_pending = false;
+                mark_steer_recorded(turn, item["clientId"].as_str(), out);
                 self.child_message(turn_id, item, Some(started), out);
                 return;
             }
@@ -1555,6 +1612,7 @@ impl<E: Env> Mapper<E> {
             && let Some(turn) = self.turns.get_mut(turn_id)
         {
             turn.prompt_pending = false;
+            mark_steer_recorded(turn, item["clientId"].as_str(), out);
         }
         if kind == "subAgentActivity" || kind == "collabAgentToolCall" {
             self.subagent_item_completed(turn_id, item, out);

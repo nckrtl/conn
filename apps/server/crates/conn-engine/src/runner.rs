@@ -579,6 +579,33 @@ impl Inner {
                 } else {
                     status
                 };
+                let mut unread_steers = Vec::new();
+                let now = tx.now().to_owned();
+                for mut item in tx.entities_where(&thread_id, "turnItems", "runId", &run_id)? {
+                    if item["type"] == "user_message"
+                        && item["status"] == "pending"
+                        && matches!(
+                            item["inputIntent"].as_str(),
+                            Some("steer" | "promoted_queued_to_steer")
+                        )
+                    {
+                        if status == "completed" {
+                            if let Some(message_id) = item["messageId"].as_str() {
+                                unread_steers.push(message_id.to_owned());
+                            }
+                        } else if matches!(status, "interrupted" | "cancelled") {
+                            item["status"] = json!("cancelled");
+                            item["completedAt"] = json!(now);
+                            item["updatedAt"] = json!(now);
+                            let node = item["nodeId"].as_str().map(str::to_owned);
+                            tx.append(
+                                Draft::new(&thread_id, "turn-item.updated", item)
+                                    .run(Some(&run_id))
+                                    .node(node.as_deref()),
+                            )?;
+                        }
+                    }
+                }
                 let ended = finish_run_as(
                     tx,
                     &thread_id,
@@ -590,6 +617,9 @@ impl Inner {
                     crate::commands::IdleWrite::TurnEnd,
                     end,
                 )?;
+                if !ended {
+                    unread_steers.clear();
+                }
                 if ended
                     && status == "completed"
                     && let Some(reason) = &stop_reason
@@ -624,11 +654,14 @@ impl Inner {
                     effects
                 };
                 tx.enqueue(None, &effects)?;
-                Ok(captured)
+                Ok((captured, unread_steers))
             })
             .await;
         match next {
-            Ok(captured) => {
+            Ok((captured, unread_steers)) => {
+                for message_id in unread_steers {
+                    self.steer_declined(&thread, run.clone(), message_id).await;
+                }
                 if captured {
                     return;
                 }
@@ -2776,6 +2809,20 @@ impl Inner {
         at_prompt_start: bool,
     ) {
         self.steer_updated(thread_id, message_id, status, at_prompt_start)
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn end_run_for_test(
+        self: &Arc<Self>,
+        thread_id: &str,
+        run_id: &str,
+        status: &'static str,
+    ) {
+        if let Some(live) = self.live_thread(thread_id) {
+            live.take_active();
+        }
+        self.end_run(thread_id, run_id, status, None, None, RunEnd::Settled)
             .await;
     }
 

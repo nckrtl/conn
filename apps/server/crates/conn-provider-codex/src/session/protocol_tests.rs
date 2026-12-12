@@ -417,6 +417,122 @@ async fn live_steer_updates_tier_and_thread_name_only_after_codex_accepts_it() {
 }
 
 #[tokio::test]
+async fn steer_stays_pending_until_codex_records_it() {
+    use conn_provider::{ProviderEvent, SteerInput, SteerStatus};
+
+    for (name, recorded, rejected, end_status) in [
+        ("recorded", true, false, "completed"),
+        ("dropped-on-stop", false, false, "interrupted"),
+        ("rejected", false, true, "completed"),
+    ] {
+        let steer_reply = if rejected {
+            r#"emit "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"no active turn to steer\"}}""#
+                .to_owned()
+        } else if recorded {
+            // Codex can record a steer before it answers the request.
+            format!(
+                r#"emit '{{"method":"item/started","params":{{"threadId":"th1","turnId":"steer-{name}","item":{{"type":"userMessage","id":"um-1","clientId":"m-steer-{name}","content":[{{"type":"text","text":"Use the smaller change."}}]}}}}}}'
+      emit '{{"method":"item/completed","params":{{"threadId":"th1","turnId":"steer-{name}","item":{{"type":"userMessage","id":"um-1","clientId":"m-steer-{name}","content":[{{"type":"text","text":"Use the smaller change."}}]}}}}}}'
+      emit "{{\"id\":$id,\"result\":{{\"turnId\":\"steer-{name}\"}}}}""#
+            )
+        } else {
+            format!(r#"emit "{{\"id\":$id,\"result\":{{\"turnId\":\"steer-{name}\"}}}}""#)
+        };
+        let cases = format!(
+            r#"    *'"method":"turn/start"'*)
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"steer-{name}\"}}}}}}"
+      emit '{{"method":"turn/started","params":{{"threadId":"th1","turn":{{"id":"steer-{name}","status":"inProgress"}}}}}}' ;;
+    *'"method":"turn/steer"'*)
+      {steer_reply}
+      emit '{{"method":"turn/completed","params":{{"threadId":"th1","turn":{{"id":"steer-{name}","status":"{end_status}"}}}}}}' ;;"#
+        );
+        let mut f = Fixture::open(
+            &format!("steer-delivery-{name}"),
+            &script_with("null", &[], &cases),
+            Duration::from_secs(1),
+        )
+        .await;
+        let input = turn(&f.thread, 1, "Work.");
+        f.session.start_turn(input.clone()).await.unwrap();
+        let mut steer_msg = input.message.clone();
+        steer_msg.message_id = format!("m-steer-{name}").into();
+        steer_msg.text = "Use the smaller change.".into();
+        let steered = f
+            .session
+            .steer_turn(SteerInput {
+                thread_id: input.thread_id.clone(),
+                run_id: input.run_id.clone(),
+                provider_thread: f.thread.clone(),
+                provider_turn_id: ids::provider_turn_id("codex", &format!("steer-{name}")).into(),
+                message: steer_msg,
+                model_selection: None,
+                app_context: vec![],
+            })
+            .await;
+        assert_eq!(steered.is_err(), rejected, "scenario {name}");
+
+        let mut steers = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+                .await
+                .expect("event before timeout")
+                .expect("event stream open");
+            match ev {
+                ProviderEvent::SteerUpdated {
+                    message_id,
+                    status,
+                    at_prompt_start,
+                    ..
+                } => steers.push((message_id.as_str().to_owned(), status, at_prompt_start)),
+                ProviderEvent::TurnTerminal(_) => break,
+                _ => {}
+            }
+        }
+        while let Ok(ev) = f.events.try_recv() {
+            if let ProviderEvent::SteerUpdated {
+                message_id,
+                status,
+                at_prompt_start,
+                ..
+            } = ev
+            {
+                steers.push((message_id.as_str().to_owned(), status, at_prompt_start));
+            }
+        }
+        let frames = all_frames(&f);
+        let steer_frame = frames
+            .iter()
+            .find(|v| v["method"] == "turn/steer")
+            .expect("turn/steer frame");
+        assert_eq!(
+            steer_frame["params"]["clientUserMessageId"],
+            format!("m-steer-{name}")
+        );
+
+        let expected = if recorded {
+            vec![
+                (format!("m-steer-{name}"), SteerStatus::Pending, None),
+                (
+                    format!("m-steer-{name}"),
+                    SteerStatus::Completed,
+                    Some(true),
+                ),
+            ]
+        } else if rejected {
+            vec![
+                (format!("m-steer-{name}"), SteerStatus::Pending, None),
+                (format!("m-steer-{name}"), SteerStatus::Completed, None),
+            ]
+        } else {
+            // Still pending at the end means unread: the engine cancels or resends it.
+            vec![(format!("m-steer-{name}"), SteerStatus::Pending, None)]
+        };
+        assert_eq!(steers, expected, "scenario {name}");
+        f.finish().await;
+    }
+}
+
+#[tokio::test]
 async fn a_turn_sends_standard_only_for_catalog_models_that_offer_the_program() {
     let mut f = Fixture::open("standard", &script("null", &[]), Duration::from_secs(1)).await;
     crate::lock(&f.provider.status)["models"] = json!([{"slug":"eligible","capabilities":{"optionDescriptors":[{"id":"cyberAccessProgram","type":"select"}]}}]);

@@ -2624,3 +2624,185 @@ async fn late_declined_steer_is_queued_and_delivered_on_the_next_turn() {
     assert_eq!(echoes, ["assistant_message echo: refused steer"]);
     assert_eq!(run_for(&p, "message:c3")["status"], "completed");
 }
+
+/// An unread steer (still `pending` when Stop interrupts the turn) is marked `cancelled`
+/// rather than `completed` so it never looks delivered.
+#[tokio::test(flavor = "current_thread")]
+async fn unread_steer_is_marked_cancelled_when_stop_interrupts_turn() {
+    let db = TempDb::new("unread-steer-cancelled-on-stop");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    // Seed a steered user message that Codex has not yet echoed (status: pending).
+    engine
+        .inner()
+        .write(|tx| {
+            let now = tx.now().to_owned();
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "message.updated",
+                    json!({
+                        "id": "m-unread",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "role": "user",
+                        "text": "dropped steer",
+                        "attachments": [],
+                        "streaming": false,
+                        "createdAt": now,
+                        "updatedAt": now,
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "turn-item.updated",
+                    json!({
+                        "id": "turn-item:m-unread",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "providerThreadId": "pt:t1:1",
+                        "providerTurnId": null,
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 2,
+                        "status": "pending",
+                        "title": null,
+                        "startedAt": now,
+                        "completedAt": null,
+                        "updatedAt": now,
+                        "type": "user_message",
+                        "messageId": "m-unread",
+                        "inputIntent": "steer",
+                        "text": "dropped steer",
+                        "attachments": [],
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    dispatch(
+        &engine,
+        json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1", "runId": "run:t1:1"}),
+    )
+    .await;
+    until_run_ends(&mut thread).await;
+
+    let p = projection(&engine, "t1").await;
+    let item = p["turnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "turn-item:m-unread")
+        .expect("unread steer turn item");
+    assert_eq!(item["status"], "cancelled");
+}
+
+/// An unread steer (still `pending` when a turn completes normally) is queued as the next
+/// turn instead of being silently dropped.
+#[tokio::test(flavor = "current_thread")]
+async fn unread_steer_is_requeued_when_turn_completes_without_reading_it() {
+    let db = TempDb::new("unread-steer-requeued-on-complete");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    // Seed a steered user message still pending when the turn ends normally.
+    engine
+        .inner()
+        .write(|tx| {
+            let now = tx.now().to_owned();
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "message.updated",
+                    json!({
+                        "id": "m-unread-done",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "createdBy": "user",
+                        "creationSource": "user",
+                        "role": "user",
+                        "text": "unread follow-up",
+                        "attachments": [],
+                        "streaming": false,
+                        "createdAt": now,
+                        "updatedAt": now,
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "turn-item.updated",
+                    json!({
+                        "id": "turn-item:m-unread-done",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "providerThreadId": "pt:t1:1",
+                        "providerTurnId": null,
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 2,
+                        "status": "pending",
+                        "title": null,
+                        "startedAt": now,
+                        "completedAt": null,
+                        "updatedAt": now,
+                        "type": "user_message",
+                        "messageId": "m-unread-done",
+                        "inputIntent": "steer",
+                        "text": "unread follow-up",
+                        "attachments": [],
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // End the active run as `completed` while the steer is still pending.
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    until_run_ends(&mut thread).await;
+    until_run_ends(&mut thread).await;
+
+    let p = projection(&engine, "t1").await;
+    let echoes: Vec<_> = item_texts(&p)
+        .into_iter()
+        .filter(|t| t == "assistant_message echo: unread follow-up")
+        .collect();
+    assert_eq!(echoes, ["assistant_message echo: unread follow-up"]);
+    let follow_up = run_for(&p, "m-unread-done");
+    assert_eq!(follow_up["steerFollowUpOfRunId"], "run:t1:1");
+    assert_eq!(follow_up["status"], "completed");
+}

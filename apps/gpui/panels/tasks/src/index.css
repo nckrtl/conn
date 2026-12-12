@@ -2,40 +2,69 @@
 
 :root {
   color-scheme: dark;
+
+  /* Dark Ocean defaults; the host overrides them live through window.__connPanel.setTheme. */
   --background: #161a1e;
   --foreground: #fbfcfd;
-  --muted: #1e2328;
-  --muted-foreground: #9b9fa4;
-  --card: #121519;
+  --muted: #1c2125;
+  --muted-foreground: #9a9c9f;
+  --card: #0d0f12;
   --card-foreground: #fbfcfd;
-  --popover: #2a2f35;
+  --popover: #323436;
   --popover-foreground: #fbfcfd;
-  --secondary: #262c33;
+  --secondary: #252a30;
   --secondary-foreground: #fbfcfd;
-  --border: #2b2e32;
-  --ring: #a8b7ca;
-  --primary: #b6c5d7;
-  --primary-foreground: #1b1d20;
-  --accent: #353c45;
+  --border: #23272b;
+  --ring: #a0b3c8;
+  --primary: #aabed3;
+  --primary-foreground: #191b1e;
+  --accent: #32383f;
   --accent-foreground: #fbfcfd;
-  --destructive: #ef4444;
-  --destructive-foreground: #f87171;
-  --success: #10b981;
-  --success-foreground: #34d399;
-  --warning: #f59e0b;
-  --warning-foreground: #fbbf24;
-  --info: #3b82f6;
-  --info-foreground: #60a5fa;
-  --merged: color-mix(in srgb, var(--info-foreground) 48%, var(--destructive));
-  --code-background: #0d0f12;
+  --destructive: #fb414a;
+  --destructive-foreground: #ff6467;
+  --success: #00bc7d;
+  --success-foreground: #00d492;
+  --warning: #fe9a00;
+  --warning-foreground: #ffb900;
+  --info: #2b7fff;
+  --info-foreground: #51a2ff;
+  --code-background: #191b1e;
   --shell-field: #25292d;
   --shell-control: #272b2e;
   --shell-divider: #2b2e32;
   --radius: 0.5rem;
+
+  /* Native tokens the host does not push, derived as conn-theme derives them (tokens.rs). Dark:
+     divider = mix_oklab(sidebar, 0.89, fg), header = mix_oklab(sidebar, 0.82, fg), so header =
+     mix_oklab(divider, 0.82 / 0.89, fg); highlight = fg at 8%. */
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 92.135%, var(--foreground));
+  --shell-highlight: color-mix(in srgb, var(--foreground) 8%, transparent);
+
+  /* Tasks surfaces, the native `TasksSurfaceColors::from_tokens` formulas. The panel background
+     is the shell card (`--background`). */
+  --tasks-card: var(--shell-control);
+  --tasks-card-hover: color-mix(in oklab, var(--shell-control) 95%, var(--foreground));
+  --tasks-lane: color-mix(in srgb, var(--shell-control) 40%, var(--background));
+  --tasks-chart-grid: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
+  --tasks-popover-rule: color-mix(in oklab, var(--popover) 80%, var(--foreground));
+  --tasks-merged: color-mix(in srgb, var(--info-foreground) 52%, var(--destructive));
+  --tasks-claude: #d97757;
+  --diff-added: var(--success);
+  --diff-removed: var(--destructive);
+
+  /* `dropdown-glass` menu shadow and `ConnTooltip` shadow (dark). */
+  --tasks-menu-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.8);
+  --tasks-tooltip-shadow: 0 4px 10px -2px rgb(0 0 0 / 0.24);
 }
 
 :root[data-appearance="light"] {
   color-scheme: light;
+  /* Light: divider = mix_oklab(sidebar, 0.90, fg), header = mix_oklab(sidebar, 0.84, fg);
+     highlight = fg at 6%. */
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 93.333%, var(--foreground));
+  --shell-highlight: color-mix(in srgb, var(--foreground) 6%, transparent);
+  --tasks-menu-shadow: 0 16px 40px -18px rgb(0 0 0 / 0.55);
+  --tasks-tooltip-shadow: 0 4px 10px -2px rgb(0 0 0 / 0.1);
 }
 
 @theme inline {
@@ -67,10 +96,36 @@
   --color-shell-field: var(--shell-field);
   --color-shell-control: var(--shell-control);
   --color-shell-divider: var(--shell-divider);
-  --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  --color-shell-divider-header: var(--shell-divider-header);
+  --color-shell-highlight: var(--shell-highlight);
+  --color-tasks-card: var(--tasks-card);
+  --color-tasks-card-hover: var(--tasks-card-hover);
+  --color-tasks-lane: var(--tasks-lane);
+  --color-tasks-chart-grid: var(--tasks-chart-grid);
+  --color-tasks-popover-rule: var(--tasks-popover-rule);
+  --color-tasks-merged: var(--tasks-merged);
+  --color-diff-added: var(--diff-added);
+  --color-diff-removed: var(--diff-removed);
+
+  /* GPUI's sans is `.SystemUIFont`, the macOS system font. */
+  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  /* conn-ui MONO_FONT is JetBrains Mono. */
   --font-mono:
     "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Native chrome sizes (conn-ui chrome.rs): UI 13/20, XS 12/16, SM 14/20. */
+  --text-ui: 13px;
+  --text-ui--line-height: 20px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+}
+
+/* The root keeps the browser's 16px so Tailwind's rem spacing and sizes stay true pixels; only
+   the body text is 13/20, the kit's font size. */
+html {
+  font-size: 16px;
 }
 
 html,
@@ -83,26 +138,169 @@ body,
   background-color: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
 }
 
-.markdown-brief p { margin: 0.35rem 0; }
-.markdown-brief ul, .markdown-brief ol { margin: 0.35rem 0; padding-left: 1.25rem; }
-.markdown-brief ul { list-style-type: disc; }
-.markdown-brief ol { list-style-type: decimal; }
+body,
+#root {
+  font-size: 13px;
+  line-height: 20px;
+}
+
+@layer base {
+  * {
+    border-color: var(--shell-divider);
+  }
+
+  button {
+    font: inherit;
+    color: inherit;
+  }
+
+  :focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--ring) 70%, transparent);
+    outline-offset: -2px;
+  }
+}
+
+/* Subtle overlay-like scrollbars, as GPUI draws them. */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--muted-foreground) 26%, transparent);
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--muted-foreground) 46%, transparent);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Brief Markdown, as conn-markdown renders it: body 14/22.75 in the prose color, blocks 10.4px
+   apart, headings kept at body size (14/18.2 medium, `HeadingStyle::BodySize`), list items 4px
+   apart, code 13/21.125, quotes with a 2px 35% rule and a 12.8px inset. */
+.markdown-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 10.4px;
+  font-size: 14px;
+  line-height: 22.75px;
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+}
+.markdown-brief > * {
+  margin: 0;
+}
+.markdown-brief :is(h1, h2, h3, h4, h5) {
+  font-size: 14px;
+  line-height: 18.2px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+.markdown-brief h6 {
+  font-size: 14px;
+  line-height: 18.2px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.markdown-brief ul,
+.markdown-brief ol {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 22px;
+}
+.markdown-brief ul {
+  list-style: disc;
+}
+.markdown-brief ol {
+  list-style: decimal;
+}
+.markdown-brief li > :is(ul, ol) {
+  margin-top: 4px;
+}
+.markdown-brief li::marker {
+  color: var(--muted-foreground);
+}
+.markdown-brief strong {
+  font-weight: 600;
+}
+.markdown-brief a {
+  color: var(--info-foreground);
+  text-decoration: none;
+  cursor: pointer;
+}
+.markdown-brief a:hover {
+  text-decoration: underline;
+}
 .markdown-brief code {
   font-family: var(--font-mono);
-  font-size: 12px;
-  background: var(--code-background);
-  padding: 0.1rem 0.3rem;
+  font-size: 13px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  padding: 1px 4px;
   border-radius: 4px;
 }
 .markdown-brief pre {
   background: var(--code-background);
-  padding: 0.6rem 0.75rem;
-  border-radius: 6px;
+  border: 1px solid var(--shell-divider);
+  padding: 10px 12px;
+  border-radius: 8px;
   overflow-x: auto;
-  margin: 0.5rem 0;
+  font-size: 13px;
+  line-height: 21.125px;
 }
-.markdown-brief pre code { background: transparent; padding: 0; }
+.markdown-brief pre code {
+  background: transparent;
+  padding: 0;
+}
+.markdown-brief blockquote {
+  border-left: 2px solid color-mix(in srgb, var(--foreground) 35%, transparent);
+  padding-left: 12.8px;
+}
+.markdown-brief hr {
+  border: 0;
+  border-top: 1px solid var(--shell-divider);
+}
+.markdown-brief table {
+  border-collapse: collapse;
+  font-size: 13px;
+  line-height: 20px;
+  display: block;
+  overflow-x: auto;
+}
+.markdown-brief :is(th, td) {
+  border: 1px solid var(--shell-divider);
+  padding: 4px 8px;
+  text-align: left;
+}
+.markdown-brief th {
+  font-weight: 500;
+}
+.markdown-brief input[type="checkbox"] {
+  margin-right: 6px;
+  accent-color: var(--primary);
+}
+
+@keyframes tasks-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.tasks-spin {
+  animation: tasks-spin 0.9s linear infinite;
+}

@@ -1,96 +1,107 @@
-import {
-  AlertTriangle,
-  CheckCircle2,
-  GitBranch,
-  GitMerge,
-  GitPullRequest,
-  GitPullRequestClosed,
-  HelpCircle,
-  Loader2,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  X,
-} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { bootstrapConnPanel, dispatchHostAction, orbitGatewayGet, subscribeConnEvents } from "@/bridge";
+import { Board } from "@/components/Board";
+import { EmptyState, IconButton, LoadingState } from "@/components/chrome";
+import { type AgentOpen, type DetailNavigation, TaskDetailView } from "@/components/TaskDetailView";
 import {
-  bootstrapConnPanel,
-  dispatchHostAction,
-  orbitGatewayGet,
-  subscribeConnEvents,
-} from "@/bridge";
-import { InsightsBar } from "@/components/InsightsBar";
-import { TaskDetailView } from "@/components/TaskDetailView";
-import {
-  ALL_LANES,
-  INSIGHTS,
-  decodeTaskInsights,
-  extractTasksPage,
-  filterTasks,
-  formatRelativeTime,
-  groupTasksByLane,
+  type TasksError,
   loadBoardSettings,
+  normalizeHiddenLanes,
   parsePullRequestUrlParts,
   saveBoardSettings,
-} from "@/lib/tasks";
+  tasksErrorNotice,
+} from "@/lib/board";
+import { normalizeTaskDetail } from "@/lib/detail";
+import { decodeTaskInsights, insightsShownFor } from "@/lib/insights";
+import {
+  type GatewayAnswer,
+  failedListReadEffect,
+  failedReadEffect,
+  publishListRead,
+  readTaskList,
+  unreachableError,
+} from "@/lib/loading";
+import { hydrateTaskWorkspaces } from "@/lib/omega";
+import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
   ConnPanelBridgeConfig,
   ConnPanelContext,
   InsightId,
   InsightsPeriod,
-  TaskAgent,
   TaskDetail,
   TaskInsights,
   TaskLane,
   TaskSummary,
+  TasksDetailTab,
   TasksLiveStatus,
   WebMcpTool,
 } from "@/types";
 
 const ORBIT_BASE = "https://gateway.orbit/api/v1";
+/** Orbit's insights refresh every 5 minutes. */
+const INSIGHTS_POLL_MS = 300_000;
+/** The list re-reads every 30 seconds when realtime updates are not flowing. */
+const LIST_POLL_MS = 30_000;
+/** Card times and working durations tick every minute. */
+const CLOCK_TICK_MS = 60_000;
+/** How long a cold-boot `list_tasks` waits for the first board read. */
+const LIST_READY_TIMEOUT_MS = 15_000;
+
+/** A Gateway read below `/api/v1`. */
+function gatewayAnswer(bridge: ConnPanelBridgeConfig, path: string): Promise<GatewayAnswer> {
+  return orbitGatewayGet(bridge, `${ORBIT_BASE}${path}`);
+}
+
+/** A Gateway read below `/api/v1` as JSON; throws when it fails, for best-effort callers. */
+async function gatewayJson(bridge: ConnPanelBridgeConfig, path: string): Promise<unknown> {
+  const res = await gatewayAnswer(bridge, path);
+  if (res.error) throw new Error(res.error);
+  return res.body;
+}
+
+/** A promise that settles once, with its resolver. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve: () => void = () => {};
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
 
 export function App() {
   const [bridge, setBridge] = useState<ConnPanelBridgeConfig | null>(null);
   const [context, setContext] = useState<ConnPanelContext | null>(null);
   const [liveStatus, setLiveStatus] = useState<TasksLiveStatus>("connecting");
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
-  const [loadingList, setLoadingList] = useState<boolean>(true);
-  const [listError, setListError] = useState<string | null>(null);
+  const [listLoaded, setListLoaded] = useState(false);
+  const [listError, setListError] = useState<TasksError | null>(null);
   const [insights, setInsights] = useState<TaskInsights | null>(null);
   const [settings, setSettings] = useState<BoardSettings>(() => loadBoardSettings());
-  const [query, setQuery] = useState<string>("");
-  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [query, setQuery] = useState("");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [expandedInsight, setExpandedInsight] = useState<InsightId | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // Detail view state
-  const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
-  const [openSeq, setOpenSeq] = useState<number>(0);
+  const [navigation, setNavigation] = useState<DetailNavigation | null>(null);
+  const [openSeq, setOpenSeq] = useState(0);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState<boolean>(false);
-  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<TasksError | null>(null);
+  const [expandedSubtasks, setExpandedSubtasks] = useState<ReadonlySet<number>>(() => new Set());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const listReqIdRef = useRef(0);
+  /** Settles when the first board read finishes, for a WebMCP `list_tasks` during cold boot. */
+  const listReady = useRef(deferred());
   const insightsReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
 
-  const stateRef = useRef({
-    bridge,
-    context,
-    tasks,
-    insights,
-    settings,
-    query,
-    selectedTaskId,
-  });
-  stateRef.current = { bridge, context, tasks, insights, settings, query, selectedTaskId };
+  const selectedTaskId = navigation?.taskId ?? null;
+  const stateRef = useRef({ bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail });
+  stateRef.current = { bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail };
 
   const setBridgeIfChanged = useCallback((next: ConnPanelBridgeConfig) => {
-    setBridge((prev) =>
-      prev && prev.url === next.url && prev.token === next.token ? prev : next,
-    );
+    setBridge((prev) => (prev && prev.url === next.url && prev.token === next.token ? prev : next));
   }, []);
 
   const updateSettings = useCallback((updater: (prev: BoardSettings) => BoardSettings) => {
@@ -105,61 +116,45 @@ export function App() {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
     const reqId = ++listReqIdRef.current;
-    if (!quiet) setLoadingList(true);
-    try {
-      const all: TaskSummary[] = [];
-      let cursor: string | null = null;
-      for (let page = 0; page < 8; page++) {
-        const qs = new URLSearchParams({ limit: "100" });
-        if (cursor) qs.set("cursor", cursor);
-        const res = await orbitGatewayGet(
-          activeBridge,
-          `${ORBIT_BASE}/conn/tasks?${qs.toString()}`,
-        );
-        if (reqId !== listReqIdRef.current) return;
-        if (res.error) {
-          if (!quiet || stateRef.current.tasks.length === 0) {
-            setListError(res.error);
-          }
-          setLoadingList(false);
-          return;
-        }
-        const { rows, nextCursor } = extractTasksPage(res.body);
-        all.push(...rows);
-        cursor = nextCursor;
-        if (!cursor) break;
+    const hadTasks = stateRef.current.tasks.length > 0;
+    if (!quiet && !hadTasks) setListLoaded(false);
+    // React state for the render, and the snapshot the WebMCP tools read right away.
+    const settle = (next: TaskSummary[] | null) => {
+      if (next) setTasks(next);
+      setListLoaded(true);
+      publishListRead(stateRef.current, next, listReady.current.resolve);
+    };
+    const result = await readTaskList((path) => gatewayAnswer(activeBridge, path));
+    if (reqId !== listReqIdRef.current) return;
+    if (!result.ok) {
+      const effect = failedListReadEffect(result.error, { quiet, hasData: stateRef.current.tasks.length > 0 });
+      if (effect.showError) setListError(result.error);
+      if (effect.clearOpenTask) {
+        // Revoked access or disabled Tasks: an open task must not stay readable either.
+        setDetail(null);
+        setDetailError(result.error);
+        stateRef.current.detail = null;
+        // An in-flight detail read must not bring the revoked task back.
+        detailReqIdRef.current += 1;
       }
-      if (reqId !== listReqIdRef.current) return;
-      setTasks(all);
-      setListError(null);
-      setNowMs(Date.now());
-    } catch (err) {
-      if (reqId !== listReqIdRef.current) return;
-      if (!quiet || stateRef.current.tasks.length === 0) {
-        setListError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (reqId === listReqIdRef.current) {
-        setLoadingList(false);
-      }
+      settle(effect.clearTasks ? [] : null);
+      return;
     }
+    // Omega links Instances by ID; read their workspaces best-effort.
+    const hydrated = await hydrateTaskWorkspaces(result.tasks, (path) => gatewayJson(activeBridge, path));
+    if (reqId !== listReqIdRef.current) return;
+    setListError(null);
+    setNowMs(Date.now());
+    settle(hydrated);
   }, []);
 
   const fetchInsights = useCallback(
-    async (
-      activeBridge: ConnPanelBridgeConfig,
-      period: InsightsPeriod,
-    ): Promise<TaskInsights | null> => {
+    async (activeBridge: ConnPanelBridgeConfig, period: InsightsPeriod): Promise<TaskInsights | null> => {
       try {
-        const res = await orbitGatewayGet(
-          activeBridge,
-          `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`,
-        );
-        if (!res.error && res.body) {
-          return decodeTaskInsights(res.body, period);
-        }
+        const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`);
+        if (!res.error && res.body) return decodeTaskInsights(res.body, period);
       } catch {
-        // Insights are best-effort and do not block the task board.
+        // Insights are best-effort and never block the task board.
       }
       return null;
     },
@@ -171,9 +166,12 @@ export function App() {
       const activeBridge = stateRef.current.bridge;
       if (!activeBridge) return;
       const reqId = ++insightsReqIdRef.current;
+      // Another period's numbers never show under this one: dashes until it reads.
+      if (stateRef.current.insights && stateRef.current.insights.period !== period) setInsights(null);
       const decoded = await fetchInsights(activeBridge, period);
       if (reqId !== insightsReqIdRef.current) return;
-      if (decoded) setInsights(decoded);
+      // As in the native panel, a failed read shows dashes rather than older numbers.
+      setInsights(decoded);
     },
     [fetchInsights],
   );
@@ -182,73 +180,68 @@ export function App() {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
     const reqId = ++detailReqIdRef.current;
-    if (!quiet) {
-      setDetailLoading(true);
-      setDetailError(null);
-    }
+    if (!quiet) setDetailError(null);
+    const stale = () => reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId;
+    const fail = (error: TasksError) => {
+      const effect = failedReadEffect(error, { quiet, hasData: stateRef.current.detail?.id === taskId });
+      if (effect.clearData) setDetail(null);
+      if (effect.showError) setDetailError(error);
+    };
+    let res: GatewayAnswer;
     try {
-      const res = await orbitGatewayGet<
-        { task?: TaskDetail; data?: TaskDetail } & Partial<TaskDetail>
-      >(activeBridge, `${ORBIT_BASE}/conn/tasks/${taskId}`);
-      if (reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId) return;
-      if (res.error || !res.body) {
-        if (!quiet) setDetailError(res.error || "Could not load task details.");
-        return;
-      }
-      const candidate = (res.body.task ?? res.body.data ?? res.body) as TaskDetail;
-      if (candidate && typeof candidate.id === "number") {
-        const subtasks = Array.isArray(candidate.subtasks)
-          ? [...candidate.subtasks]
-              .map((sub) => ({
-                ...sub,
-                deliverables: Array.isArray(sub.deliverables) ? sub.deliverables : [],
-              }))
-              .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-          : [];
-        setDetail({
-          ...candidate,
-          subtasks,
-          agents: Array.isArray(candidate.agents) ? candidate.agents : [],
-        });
-        setDetailError(null);
-      } else if (!quiet) {
-        setDetailError("Unexpected task detail response from Orbit Gateway.");
-      }
+      res = await gatewayAnswer(activeBridge, `/tasks/${taskId}`);
     } catch (err) {
-      if (reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId) return;
-      if (!quiet) {
-        setDetailError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (reqId === detailReqIdRef.current) {
-        setDetailLoading(false);
-      }
+      if (!stale()) fail(unreachableError(err));
+      return;
     }
+    if (stale()) return;
+    if (res.error || !res.body) {
+      fail({ message: res.error ?? "Could not load the task.", status: res.status, code: res.code });
+      return;
+    }
+    const decoded = normalizeTaskDetail(res.body);
+    if (!decoded) {
+      fail({ message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null });
+      return;
+    }
+    const [hydrated] = await hydrateTaskWorkspaces([decoded], (path) => gatewayJson(activeBridge, path));
+    if (stale()) return;
+    setDetail(hydrated ?? decoded);
+    setDetailError(null);
   }, []);
 
   const openTask = useCallback((taskId: number) => {
-    const isSameTask = stateRef.current.selectedTaskId === taskId;
-    setSelectedTaskId(taskId);
-    if (!isSameTask) {
+    if (stateRef.current.selectedTaskId !== taskId) {
       setDetail(null);
+      setExpandedSubtasks(new Set());
     }
+    setNavigation({ taskId, subtaskId: null, tab: "brief" });
     setDetailError(null);
     setActionNotice(null);
+    setSettingsOpen(false);
     setOpenSeq((n) => n + 1);
+  }, []);
+
+  const showBoard = useCallback(() => {
+    // A detail read still in flight must not reopen the task.
+    detailReqIdRef.current += 1;
+    setNavigation(null);
+    setDetail(null);
+    setDetailError(null);
+    setActionNotice(null);
+    setExpandedSubtasks(new Set());
   }, []);
 
   const openPullRequest = useCallback(async (url: string) => {
     const activeBridge = stateRef.current.bridge;
-    if (!activeBridge) return;
     const trimmed = url.trim();
-    if (!trimmed) return;
+    if (!activeBridge || !trimmed) return;
     setActionNotice(null);
     try {
       const parts = parsePullRequestUrlParts(trimmed);
       if (parts) {
         const rawProjectId = stateRef.current.context?.projectId;
-        const projectId =
-          typeof rawProjectId === "string" && rawProjectId.trim() ? rawProjectId.trim() : null;
+        const projectId = typeof rawProjectId === "string" && rawProjectId.trim() ? rawProjectId.trim() : null;
         await dispatchHostAction(activeBridge, {
           action: "openPullRequest",
           projectId,
@@ -265,189 +258,75 @@ export function App() {
     }
   }, []);
 
-  const openAgent = useCallback(async (taskId: number, taskTitle: string, agent: TaskAgent) => {
+  const openAgent = useCallback(async (open: AgentOpen) => {
     const activeBridge = stateRef.current.bridge;
-    if (!activeBridge || !agent.conn) return;
+    const taskId = stateRef.current.selectedTaskId;
+    if (!activeBridge || taskId === null) return;
     setActionNotice(null);
     try {
-      const rawRole = typeof agent.role === "string" && agent.role.trim() ? agent.role.trim() : "agent";
-      const roleLabel =
-        rawRole.charAt(0).toUpperCase() +
-        rawRole.slice(1) +
-        (agent.attempt && agent.attempt > 1 ? ` #${agent.attempt}` : "");
-      const detailText = [agent.provider, agent.model, agent.effort].filter(Boolean).join(" · ");
       await dispatchHostAction(activeBridge, {
         action: "openTaskAgent",
-        environmentId: agent.conn.environment_id,
-        threadId: agent.conn.thread_id,
+        environmentId: open.environmentId,
+        threadId: open.threadId,
         taskId,
-        agentLabel: taskTitle,
-        agentRole: detailText ? `${roleLabel} · ${detailText}` : roleLabel,
+        agentLabel: open.title,
+        agentRole: open.detail,
       });
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
-  const buildTools = useCallback((): WebMcpTool[] => {
-    const validLanes = new Set<string>(ALL_LANES.map((l) => l.id));
-    const validInsights = new Set<string>(INSIGHTS.map((i) => i.id));
-    return [
-      {
-        name: "list_tasks",
-        description: "List Orbit tasks on the board, optionally filtered by search query or lane.",
-        annotations: { readOnlyHint: true, idempotentHint: true },
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string" },
-            lane: {
-              type: "string",
-              enum: ["attention", "in_progress", "review", "backlog", "done"],
-            },
-          },
-        },
-        execute: async (input) => {
-          const q = typeof input.query === "string" ? input.query : stateRef.current.query;
-          const filtered = filterTasks(stateRef.current.tasks, q);
-          const grouped = groupTasksByLane(filtered);
-          const lane = typeof input.lane === "string" ? input.lane : null;
-          return {
-            total: filtered.length,
-            tasks:
-              lane && Object.hasOwn(grouped, lane) ? grouped[lane as TaskLane] : filtered,
-          };
-        },
-      },
-      {
-        name: "open_task",
-        description: "Open the detail view for a specific Orbit task by numeric ID.",
-        inputSchema: {
-          type: "object",
-          properties: { taskId: { type: "integer", minimum: 1 } },
-          required: ["taskId"],
-        },
-        execute: async (input) => {
-          const taskId = Number(input.taskId);
-          if (!Number.isInteger(taskId) || taskId <= 0) {
-            throw new Error("taskId must be a positive integer");
-          }
-          openTask(taskId);
-          return { ok: true, taskId };
-        },
-      },
-      {
-        name: "close_task",
-        description: "Return from a task detail view back to the Tasks board.",
-        inputSchema: { type: "object", properties: {} },
-        execute: async () => {
-          setSelectedTaskId(null);
-          setDetail(null);
-          return { ok: true };
-        },
-      },
-      {
-        name: "get_insights",
-        description: "Read Orbit task delivery and token insights for a time period.",
-        annotations: { readOnlyHint: true, idempotentHint: true },
-        inputSchema: {
-          type: "object",
-          properties: { period: { type: "string", enum: ["24h", "7d", "30d"] } },
-        },
-        execute: async (input) => {
-          const period: InsightsPeriod =
-            input.period === "24h" || input.period === "7d" || input.period === "30d"
-              ? input.period
-              : stateRef.current.settings.insightPeriod;
-          if (stateRef.current.insights?.period === period) {
-            return { period, insights: stateRef.current.insights };
-          }
+  const buildTools = useCallback(
+    (): WebMcpTool[] =>
+      buildTasksTools({
+        state: () => stateRef.current,
+        whenListReady: () =>
+          Promise.race([
+            listReady.current.promise,
+            new Promise<void>((done) => setTimeout(done, LIST_READY_TIMEOUT_MS)),
+          ]),
+        openTask,
+        showBoard,
+        setQuery,
+        updateSettings,
+        fetchInsights: async (period) => {
           const activeBridge = stateRef.current.bridge;
-          if (!activeBridge) {
-            return { period, insights: null };
-          }
-          const fetched = await fetchInsights(activeBridge, period);
-          return { period, insights: fetched };
+          const fetched = activeBridge ? await fetchInsights(activeBridge, period) : null;
+          // A read of the board's own period refreshes the strip too.
+          if (fetched && period === stateRef.current.settings.insightPeriod) setInsights(fetched);
+          return fetched;
         },
-      },
-      {
-        name: "set_board_filters",
-        description: "Update board search query, hidden lanes, hidden insights, or insight period.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            query: { type: "string" },
-            hiddenLanes: { type: "array", items: { type: "string" } },
-            hiddenInsights: { type: "array", items: { type: "string" } },
-            insightPeriod: { type: "string", enum: ["24h", "7d", "30d"] },
-          },
-        },
-        execute: async (input) => {
-          if (typeof input.query === "string") setQuery(input.query);
-          updateSettings((prev) => ({
-            hiddenLanes: Array.isArray(input.hiddenLanes)
-              ? input.hiddenLanes.filter(
-                  (l): l is TaskLane => typeof l === "string" && validLanes.has(l),
-                )
-              : prev.hiddenLanes,
-            hiddenInsights: Array.isArray(input.hiddenInsights)
-              ? input.hiddenInsights.filter(
-                  (i): i is InsightId => typeof i === "string" && validInsights.has(i),
-                )
-              : prev.hiddenInsights,
-            insightPeriod:
-              input.insightPeriod === "24h" ||
-              input.insightPeriod === "7d" ||
-              input.insightPeriod === "30d"
-                ? input.insightPeriod
-                : prev.insightPeriod,
-          }));
-          return { ok: true };
-        },
-      },
-    ];
-  }, [fetchInsights, openTask, updateSettings]);
+      }),
+    [fetchInsights, openTask, showBoard, updateSettings],
+  );
 
   useEffect(() => {
-    bootstrapConnPanel({
-      onBridge: setBridgeIfChanged,
-      onContext: setContext,
-      tools: buildTools,
-    });
+    bootstrapConnPanel({ onBridge: setBridgeIfChanged, onContext: setContext, tools: buildTools });
   }, [buildTools, setBridgeIfChanged]);
 
-  // Minute clock for relative timestamps
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 60_000);
+    const id = setInterval(() => setNowMs(Date.now()), CLOCK_TICK_MS);
     return () => clearInterval(id);
   }, []);
 
-  // Bridge data loads + Orbit NATS SSE invalidations + 30s fallback & 5m insights poll
+  // Data loads, Orbit realtime invalidations over SSE, and the fallback polls.
   useEffect(() => {
     if (!bridge) return;
     void loadTasks(false);
-
     const stopSse = subscribeConnEvents(bridge, ({ event, data }) => {
       if (event === "orbit.tasks.status" && data && typeof data === "object") {
         const s = (data as { status?: string }).status;
-        if (s === "connecting" || s === "live" || s === "polling") {
-          setLiveStatus(s);
-        }
+        if (s === "connecting" || s === "live" || s === "polling") setLiveStatus(s);
       } else if (event === "orbit.tasks.invalidation" && data && typeof data === "object") {
         void loadTasks(true);
         const taskId = (data as { taskId?: number }).taskId;
         const selected = stateRef.current.selectedTaskId;
-        if (selected !== null && (taskId === undefined || taskId === selected)) {
-          void loadTaskDetail(selected, true);
-        }
+        if (selected !== null && (taskId === undefined || taskId === selected)) void loadTaskDetail(selected, true);
       }
     });
-
-    const listPoll = setInterval(() => void loadTasks(true), 30_000);
-    const insightsPoll = setInterval(
-      () => void loadInsights(stateRef.current.settings.insightPeriod),
-      300_000,
-    );
+    const listPoll = setInterval(() => void loadTasks(true), LIST_POLL_MS);
+    const insightsPoll = setInterval(() => void loadInsights(stateRef.current.settings.insightPeriod), INSIGHTS_POLL_MS);
     return () => {
       stopSse();
       clearInterval(listPoll);
@@ -455,357 +334,132 @@ export function App() {
     };
   }, [bridge, loadInsights, loadTaskDetail, loadTasks]);
 
-  // Load selected task detail whenever bridge, selectedTaskId, or openSeq changes
   useEffect(() => {
-    if (bridge && selectedTaskId !== null) {
-      void loadTaskDetail(selectedTaskId, false);
-    }
+    if (bridge && selectedTaskId !== null) void loadTaskDetail(selectedTaskId, false);
   }, [bridge, loadTaskDetail, openSeq, selectedTaskId]);
 
-  // Reload insights whenever bridge or period changes
   useEffect(() => {
-    if (bridge) {
-      void loadInsights(settings.insightPeriod);
-    }
+    if (bridge) void loadInsights(settings.insightPeriod);
   }, [bridge, loadInsights, settings.insightPeriod]);
 
-  // Escape closes popovers/expanded charts
+  // Escape closes the settings menu first, then an open insight chart.
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (settingsOpen) setSettingsOpen(false);
-        else if (expandedInsight) setExpandedInsight(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        event.preventDefault();
+      } else if (expandedInsight) {
+        setExpandedInsight(null);
+        event.preventDefault();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [expandedInsight, settingsOpen]);
 
-  const filtered = useMemo(() => filterTasks(tasks, query), [tasks, query]);
-  const grouped = useMemo(() => groupTasksByLane(filtered), [filtered]);
-  const hiddenLaneSet = useMemo(() => new Set(settings.hiddenLanes), [settings.hiddenLanes]);
+  const listTitle = useMemo(
+    () => (selectedTaskId !== null ? tasks.find((t) => t.id === selectedTaskId)?.title ?? null : null),
+    [selectedTaskId, tasks],
+  );
 
-  if (selectedTaskId !== null) {
-    return (
-      <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
-        {actionNotice && (
-          <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive shrink-0">
-            <span className="truncate">{actionNotice}</span>
-            <button
-              type="button"
-              onClick={() => setActionNotice(null)}
-              className="text-destructive/80 hover:text-destructive"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
+  let body: React.ReactNode;
+  if (navigation) {
+    body = (
+      <TaskDetailView
+        key={navigation.taskId}
+        navigation={navigation}
+        detail={detail?.id === navigation.taskId ? detail : null}
+        error={detailError}
+        listTitle={listTitle}
+        liveStatus={liveStatus}
+        notice={actionNotice}
+        expandedSubtasks={expandedSubtasks}
+        onBack={showBoard}
+        onRetry={() => void loadTaskDetail(navigation.taskId, false)}
+        onOpenSubtask={(subtaskId, tab) =>
+          setNavigation((prev) => (prev ? { ...prev, subtaskId, tab: tab ?? "brief" } : prev))
+        }
+        onSetTab={(tab: TasksDetailTab) => setNavigation((prev) => (prev ? { ...prev, tab } : prev))}
+        onToggleSubtask={(id) =>
+          setExpandedSubtasks((prev) => {
+            const next = new Set(prev);
+            if (!next.delete(id)) next.add(id);
+            return next;
+          })
+        }
+        onOpenPullRequest={(url) => void openPullRequest(url)}
+        onOpenAgent={(open) => void openAgent(open)}
+      />
+    );
+  } else if (!bridge || (!listLoaded && tasks.length === 0)) {
+    body = <LoadingState label="Loading Orbit tasks" />;
+  } else if (listError && tasks.length === 0) {
+    const notice = tasksErrorNotice(listError);
+    body = (
+      <EmptyState
+        icon={notice.icon}
+        title={notice.title}
+        description={listError.message}
+        actions={[{ label: "Try again", icon: "refresh", onClick: () => void loadTasks(false) }]}
+      />
+    );
+  } else if (tasks.length === 0) {
+    body = <EmptyState icon="checklist" title="No tasks" description="Tasks Orbit runs for this project show here." />;
+  } else {
+    body = (
+      <>
+        {actionNotice ? (
+          <div className="m-1 flex items-center gap-2 rounded-lg bg-warning/10 px-3 py-2 text-ui text-warning">
+            <span className="min-w-0 flex-1">{actionNotice}</span>
+            <IconButton icon="close" label="Dismiss" onClick={() => setActionNotice(null)} />
           </div>
-        )}
-        <div className="min-h-0 flex-1">
-          <TaskDetailView
-            key={selectedTaskId}
-            detail={detail}
-            loading={detailLoading}
-            error={detailError}
-            nowMs={nowMs}
-            onBack={() => {
-              setSelectedTaskId(null);
-              setDetail(null);
-              setActionNotice(null);
-            }}
-            onRetry={() => void loadTaskDetail(selectedTaskId, false)}
-            onOpenPullRequest={(url) => void openPullRequest(url)}
-            onOpenAgent={(taskId, title, agent) => void openAgent(taskId, title, agent)}
-          />
-        </div>
-      </div>
+        ) : null}
+        <Board
+          tasks={tasks}
+          insights={insightsShownFor(insights, settings.insightPeriod)}
+          query={query}
+          settings={settings}
+          settingsOpen={settingsOpen}
+          expandedInsight={expandedInsight}
+          nowMs={nowMs}
+          onQueryChange={setQuery}
+          onToggleSettings={() => setSettingsOpen((open) => !open)}
+          onToggleLane={(lane: TaskLane) =>
+            updateSettings((prev) => ({
+              ...prev,
+              hiddenLanes: prev.hiddenLanes.includes(lane)
+                ? prev.hiddenLanes.filter((l) => l !== lane)
+                : normalizeHiddenLanes([...prev.hiddenLanes, lane]),
+            }))
+          }
+          onToggleInsight={(id) => {
+            if (expandedInsight === id) setExpandedInsight(null);
+            updateSettings((prev) => ({
+              ...prev,
+              hiddenInsights: prev.hiddenInsights.includes(id)
+                ? prev.hiddenInsights.filter((i) => i !== id)
+                : [...prev.hiddenInsights, id],
+            }));
+          }}
+          onSetPeriod={(period) => updateSettings((prev) => ({ ...prev, insightPeriod: period }))}
+          onExpandInsight={setExpandedInsight}
+          onOpenTask={openTask}
+          onOpenPullRequest={(url) => void openPullRequest(url)}
+        />
+      </>
     );
   }
 
   return (
-    <div
-      className="relative flex h-full flex-col overflow-hidden bg-background text-foreground"
-      onClick={() => {
+    <main
+      aria-label="Tasks"
+      className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background text-foreground"
+      onMouseDown={() => {
         if (settingsOpen) setSettingsOpen(false);
       }}
     >
-      {/* Toolbar */}
-      <div className="flex items-center gap-2 border-b border-border px-3 py-2 shrink-0">
-        <div className="relative flex-1 min-w-0">
-          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="text"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search tasks"
-            className="h-7 w-full rounded-md border border-border bg-shell-field pl-7 pr-7 text-xs text-foreground outline-none focus:border-ring"
-          />
-          {query && (
-            <button
-              type="button"
-              onClick={() => setQuery("")}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-
-        <span
-          title={`Realtime status: ${liveStatus}`}
-          className={`h-2 w-2 rounded-full shrink-0 ${
-            liveStatus === "live"
-              ? "bg-success"
-              : liveStatus === "connecting"
-                ? "bg-warning"
-                : "bg-muted-foreground/50"
-          }`}
-        />
-
-        <button
-          type="button"
-          onClick={() => void loadTasks(false)}
-          title="Refresh tasks"
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-        </button>
-
-        <div className="relative" onClick={(e) => e.stopPropagation()}>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen((v) => !v)}
-            className="inline-flex h-7 items-center gap-1 rounded-md border border-border bg-shell-control px-2 text-xs text-foreground hover:bg-accent"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span>View</span>
-          </button>
-          {settingsOpen && (
-            <div className="absolute right-0 top-8 z-20 w-56 rounded-xl border border-border bg-popover p-3 shadow-xl text-xs">
-              <div className="font-medium text-popover-foreground mb-1.5">Insights period</div>
-              <div className="flex gap-1 mb-3">
-                {(["24h", "7d", "30d"] as const).map((period) => (
-                  <button
-                    key={period}
-                    type="button"
-                    onClick={() =>
-                      updateSettings((prev) => ({ ...prev, insightPeriod: period }))
-                    }
-                    className={`flex-1 rounded px-2 py-1 text-[11px] font-medium ${
-                      settings.insightPeriod === period
-                        ? "bg-primary text-primary-foreground"
-                        : "bg-shell-control text-foreground hover:bg-accent"
-                    }`}
-                  >
-                    {period}
-                  </button>
-                ))}
-              </div>
-              <div className="font-medium text-popover-foreground mb-1">Lanes</div>
-              <div className="space-y-1 mb-3">
-                {ALL_LANES.map((lane) => {
-                  const shown = !hiddenLaneSet.has(lane.id);
-                  return (
-                    <label key={lane.id} className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={shown}
-                        onChange={() =>
-                          updateSettings((prev) => ({
-                            ...prev,
-                            hiddenLanes: shown
-                              ? [...prev.hiddenLanes, lane.id]
-                              : prev.hiddenLanes.filter((l) => l !== lane.id),
-                          }))
-                        }
-                      />
-                      <span>{lane.label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-              <div className="font-medium text-popover-foreground mb-1">Insights</div>
-              <div className="space-y-1 max-h-36 overflow-y-auto">
-                {INSIGHTS.map((spec) => {
-                  const shown = !settings.hiddenInsights.includes(spec.id);
-                  return (
-                    <label key={spec.id} className="flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={shown}
-                        onChange={() =>
-                          updateSettings((prev) => ({
-                            ...prev,
-                            hiddenInsights: shown
-                              ? [...prev.hiddenInsights, spec.id]
-                              : prev.hiddenInsights.filter((i) => i !== spec.id),
-                          }))
-                        }
-                      />
-                      <span>{spec.label}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* Insights 2-row cards + expandable chart */}
-      <InsightsBar
-        insights={insights}
-        hiddenInsights={settings.hiddenInsights}
-        expanded={expandedInsight}
-        onExpand={setExpandedInsight}
-      />
-
-      {/* Board body */}
-      <div className="flex-1 overflow-y-auto px-3 py-3">
-        {actionNotice && (
-          <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
-            <span className="truncate">{actionNotice}</span>
-            <button
-              type="button"
-              onClick={() => setActionNotice(null)}
-              className="text-destructive/80 hover:text-destructive"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-        {loadingList && tasks.length === 0 && (
-          <div className="flex h-32 items-center justify-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            Loading Orbit tasks…
-          </div>
-        )}
-
-        {listError && tasks.length === 0 && (
-          <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-            <AlertTriangle className="h-5 w-5 text-warning" />
-            <div className="text-xs text-muted-foreground max-w-xs">{listError}</div>
-            <button
-              type="button"
-              onClick={() => void loadTasks(false)}
-              className="rounded-md border border-border bg-shell-control px-3 py-1 text-xs font-medium hover:bg-accent"
-            >
-              Retry
-            </button>
-          </div>
-        )}
-
-        {(!loadingList || tasks.length > 0) && !listError && filtered.length === 0 && (
-          <div className="py-12 text-center text-xs text-muted-foreground">
-            {query.trim() ? "No matching tasks." : "Nothing here yet."}
-          </div>
-        )}
-
-        {filtered.length > 0 &&
-          ALL_LANES.every((lane) => hiddenLaneSet.has(lane.id) || grouped[lane.id].length === 0) && (
-            <div className="py-12 text-center text-xs text-muted-foreground">
-              All matching lanes are hidden in View settings.
-            </div>
-          )}
-
-        {filtered.length > 0 && (
-          <div className="flex flex-col gap-4">
-            {ALL_LANES.filter((lane) => !hiddenLaneSet.has(lane.id)).map((lane) => {
-              const rows = grouped[lane.id];
-              if (rows.length === 0) return null;
-              return (
-                <section key={lane.id}>
-                  <div className="mb-1.5 flex items-center justify-between px-1 text-xs font-medium text-muted-foreground">
-                    <span>{lane.label}</span>
-                    <span className="tabular-nums">{rows.length}</span>
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    {rows.map((task) => {
-                      const age = formatRelativeTime(
-                        task.last_activity_at ?? task.updated_at ?? task.created_at,
-                        nowMs,
-                      );
-                      const counts = task.subtask_counts;
-                      return (
-                        <div
-                          key={task.id}
-                          onClick={() => openTask(task.id)}
-                          className="flex flex-col gap-1 rounded-lg border border-border/70 bg-card px-3 py-2 cursor-pointer hover:bg-muted/70 hover:border-ring/50 transition-colors"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex items-start gap-1.5 min-w-0">
-                              <span className="font-mono text-[11px] text-muted-foreground shrink-0 mt-0.5">
-                                #{task.id}
-                              </span>
-                              <span className="font-medium text-foreground truncate">
-                                {task.title}
-                              </span>
-                            </div>
-                            {age && (
-                              <span className="text-[11px] text-muted-foreground shrink-0 tabular-nums">
-                                {age}
-                              </span>
-                            )}
-                          </div>
-
-                          {task.attention && (
-                            <div className="flex items-center gap-1 text-[11px] text-warning-foreground truncate">
-                              {task.attention.kind === "question" ? (
-                                <HelpCircle className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <AlertTriangle className="h-3 w-3 shrink-0" />
-                              )}
-                              <span className="truncate">
-                                {task.attention.question || task.attention.reason || "Attention needed"}
-                              </span>
-                            </div>
-                          )}
-
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
-                            <span className="rounded bg-secondary px-1.5 py-0.5 text-foreground/90">
-                              {task.project.name}
-                            </span>
-                            {task.workspace?.branch && (
-                              <span className="inline-flex items-center gap-0.5 font-mono truncate max-w-[160px]">
-                                <GitBranch className="h-3 w-3" />
-                                {task.workspace.branch}
-                              </span>
-                            )}
-                            {counts && counts.total > 0 && (
-                              <span className="inline-flex items-center gap-0.5 tabular-nums">
-                                <CheckCircle2 className="h-3 w-3 text-success" />
-                                {counts.completed}/{counts.total}
-                              </span>
-                            )}
-                            {task.pull_request && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void openPullRequest(task.pull_request!.url);
-                                }}
-                                className="inline-flex items-center gap-0.5 rounded bg-secondary px-1.5 py-0.5 font-mono hover:bg-accent text-foreground"
-                              >
-                                {task.pull_request.state === "merged" ? (
-                                  <GitMerge className="h-3 w-3" style={{ color: "var(--merged)" }} />
-                                ) : task.pull_request.state === "closed" ? (
-                                  <GitPullRequestClosed className="h-3 w-3 text-destructive" />
-                                ) : (
-                                  <GitPullRequest className="h-3 w-3 text-success" />
-                                )}
-                                #{task.pull_request.number}
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+      {body}
+    </main>
   );
 }

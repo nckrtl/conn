@@ -64,7 +64,8 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
-export type TaskLane = "attention" | "in_progress" | "review" | "backlog" | "done";
+/** Board lanes, in board order (native `TaskLane::ALL`): a view over Orbit statuses. */
+export type TaskLane = "backlog" | "todo" | "in_progress" | "done";
 
 export type SubtaskStatus =
   | "todo"
@@ -113,10 +114,12 @@ export interface TaskWorkspace {
   conn_environment_id?: string | null;
 }
 
+export type PullRequestState = "open" | "merged" | "closed";
+
 export interface TaskPullRequest {
   number: number;
   url: string;
-  state?: "open" | "merged" | "closed" | null;
+  state?: PullRequestState | null;
 }
 
 export interface SubtaskCounts {
@@ -132,6 +135,8 @@ export interface TaskSummary {
   id: number;
   title: string;
   status: TaskStatus;
+  /** Omega links the task's Instance by ID; its workspace is read from `GET /api/v1/instances`. */
+  instance_id?: number | null;
   attention?: TaskAttention | null;
   project: TaskProject;
   workspace?: TaskWorkspace | null;
@@ -198,6 +203,8 @@ export type InsightId =
 
 export interface InsightsSummary {
   tasks?: number | null;
+  /** Omega: tasks that completed in the period. */
+  completed?: number | null;
   merged?: number | null;
   tokens?: number | null;
   tokens_per_merged_pr?: number | null;
@@ -211,9 +218,15 @@ export interface InsightsSummary {
 }
 
 export interface InsightsBucket {
+  /** `YYYY-MM-DD` for a day, the ISO start of the hour for an hour. */
   date: string;
-  merged?: number;
+  merged: number;
   values: InsightsSummary;
+}
+
+export interface InsightsWeek {
+  week_start: string;
+  tokens_per_merged_pr?: number | null;
 }
 
 export interface InsightsBreakdownRow {
@@ -229,9 +242,22 @@ export interface TaskInsights {
   period: InsightsPeriod;
   current: InsightsSummary;
   previous: InsightsSummary;
+  /** The last 12 weeks, oldest first, whatever the period. */
+  weekly: InsightsWeek[];
   daily: InsightsBucket[];
   hourly: InsightsBucket[];
   by_model: InsightsBreakdownRow[];
+  /** Omega's per-Project factory insights, when the answer came from Omega. */
+  projects?: ProjectTaskInsights[];
+}
+
+/** Factory insights Omega returns for one Project. */
+export interface ProjectTaskInsights {
+  project_id: number;
+  throughput: { completed: number; failed: number; merged: number };
+  cycle_time_seconds: { samples: number; p50?: number | null; p90?: number | null; p95?: number | null };
+  review_rounds: number;
+  failure_causes: Record<string, number>;
 }
 
 export interface BoardSettings {
@@ -241,3 +267,5 @@ export interface BoardSettings {
 }
 
 export type TasksLiveStatus = "connecting" | "live" | "polling";
+
+export type TasksDetailTab = "brief" | "subtasks" | "agents";

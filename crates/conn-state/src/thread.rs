@@ -416,8 +416,6 @@ struct TrackedRun {
     queue_position: Option<i64>,
     queue_held: bool,
     requested_at: String,
-    /// The annotations of an `annotation` run; `None` for a message run.
-    annotation: Option<crate::queue::QueuedAnnotationRun>,
 }
 
 /// Derived context window usage for the active provider thread, matching Conn's
@@ -1675,17 +1673,8 @@ impl ThreadState {
             queue_position: run.queue_position.flatten(),
             queue_held: run.queue_held == Some(true),
             requested_at: run.requested_at.clone(),
-            annotation: crate::queue::QueuedAnnotationRun::from_run(run),
         };
         self.runs.insert(run.id.clone(), tracked.clone()) != Some(tracked)
-    }
-
-    /// The annotations queued run `run_id` sends, or `None` for a message run.
-    pub(crate) fn queued_annotation_run(
-        &self,
-        run_id: &str,
-    ) -> Option<&crate::queue::QueuedAnnotationRun> {
-        self.runs.get(run_id)?.annotation.as_ref()
     }
 
     pub fn delegated_results(&self, id: &str) -> Option<&[crate::thread_feed::DelegatedResult]> {

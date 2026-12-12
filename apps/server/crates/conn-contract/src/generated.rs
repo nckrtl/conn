@@ -5168,10 +5168,14 @@ pub struct OrchestrationV2Run {
 }
 
 /// Conn: what an `OrchestrationV2Run` sends. A run without `kind` sends its message.
+/// `annotation` is legacy: servers before 0.7.5 queued annotation runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum OrchestrationV2RunKind {
     #[serde(rename = "annotation")]
     Annotation,
+    /// A kind this client does not know, so a run from a newer server still decodes.
+    #[serde(other, skip_serializing)]
+    Unknown,
 }
 
 /// Conn: one annotation of an annotation run, as the server last read it.

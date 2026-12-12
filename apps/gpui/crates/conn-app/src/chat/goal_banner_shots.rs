@@ -310,7 +310,7 @@ fn hovering_the_objective_shows_no_last_check_reason() {
     }
 }
 
-/// The queue pile (#673: an annotation and a message) above the card and the goal tray under it
+/// The queue pile (two queued messages) above the card and the goal tray under it
 /// share the composer lane: the pile tucks behind the card's top, the tray behind its bottom.
 #[test]
 fn the_pile_and_the_goal_tray_share_the_composer_lane() {
@@ -321,7 +321,7 @@ fn the_pile_and_the_goal_tray_share_the_composer_lane() {
             THREAD,
             true,
             &[
-                Queued::Annotation("ann-4", 4, "Rename the gray button for typing"),
+                Queued::Message("Rename the gray button for typing"),
                 Queued::Message("Then apply the styles quickly"),
             ],
         );
@@ -344,16 +344,16 @@ fn the_pile_and_the_goal_tray_share_the_composer_lane() {
             });
         settle(&mut ctx, window);
         let card = bounds_of(&mut ctx, window, "Message input card");
-        let annotation = bounds_of(
+        let first = bounds_of(
             &mut ctx,
             window,
-            "Annotation 1 of 2: Rename the gray button for typing",
+            "Queued message 1 of 2: Rename the gray button for typing",
         );
         let tray = strip_bounds(&mut ctx, window);
         assert!(
-            annotation.bottom() <= card.top() + gpui_kit::px(1.0)
-                && annotation.bottom() > card.top() - gpui_kit::px(40.0),
-            "{theme}: the pile's first row sits on the card: {annotation:?} over {card:?}"
+            first.bottom() <= card.top() + gpui_kit::px(1.0)
+                && first.bottom() > card.top() - gpui_kit::px(40.0),
+            "{theme}: the pile's first row sits on the card: {first:?} over {card:?}"
         );
         assert!(
             (f32::from(tray.top()) - (f32::from(card.bottom()) - TUCK_PX)).abs() <= 1.0,
@@ -365,7 +365,7 @@ fn the_pile_and_the_goal_tray_share_the_composer_lane() {
                 .unwrap_or_else(|error| panic!("no screenshot: {error}"));
             let scale = image.width() as f32 / WIDTH_PX;
             let dev = |points: f32| (points * scale).round().max(0.0) as u32;
-            let top = dev(f32::from(annotation.top()) - 40.0);
+            let top = dev(f32::from(first.top()) - 40.0);
             let bottom = dev(f32::from(tray.bottom()) + 12.0).min(image.height());
             let left = dev(f32::from(card.left()) - 24.0);
             let right = dev(f32::from(card.right()) + 24.0).min(image.width());

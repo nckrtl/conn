@@ -1,67 +1,23 @@
-//! The queue: its rows (queued messages and queued annotations) and their actions (desktop's
-//! `Send now`, `Edit`, `Remove`, reorder).
+//! The queue: its rows and their actions (desktop's `Send now`, `Edit`, `Remove`, reorder).
 
-use conn_contract::{AnnotationStatus, ChatAttachment, OrchestrationV2Command};
+use conn_contract::{ChatAttachment, OrchestrationV2Command};
 use conn_state::QueueRequest;
 
 use crate::FfiError;
 use crate::types::FfiAttachment;
 
-/// What a queued run sends.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
-pub enum FfiQueueRowKind {
-    Message,
-    Annotation,
-}
-
-/// An annotation's state as its queue row shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
-pub enum FfiAnnotationStatus {
-    Todo,
-    InProgress,
-    Done,
-}
-
-impl From<AnnotationStatus> for FfiAnnotationStatus {
-    fn from(status: AnnotationStatus) -> Self {
-        match status {
-            AnnotationStatus::Todo => Self::Todo,
-            AnnotationStatus::InProgress => Self::InProgress,
-            AnnotationStatus::Done => Self::Done,
-        }
-    }
-}
-
-/// What an annotation row draws (`conn_state::AnnotationRow`).
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
-pub struct FfiQueueAnnotation {
-    pub project_id: String,
-    pub id: String,
-    pub number: i64,
-    pub comment: String,
-    pub status: FfiAnnotationStatus,
-    pub question: bool,
-    /// The page or device the pin sits on; `None` until the project's annotation list
-    /// ([`crate::ConnCore::follow_annotations`]) holds it.
-    pub page_label: Option<String>,
-    /// Every annotation id the run sends; bin removes them all.
-    pub ids: Vec<String>,
-}
-
-/// One queue row (`conn_state::QueueRow`).
+/// One queue row (`conn_state::QueueRow`): a queued run's message.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record, serde::Serialize, serde::Deserialize)]
 pub struct FfiQueueRow {
     /// The row's `QueuedUser` entry id.
     pub entry_id: String,
     pub run_id: String,
     pub message_id: String,
-    pub kind: FfiQueueRowKind,
-    /// The message text, or the annotation's comment.
+    /// The message text.
     pub text: String,
     pub created_at: String,
     pub created_by_agent: bool,
     pub attachments: Vec<FfiAttachment>,
-    pub annotation: Option<FfiQueueAnnotation>,
 }
 
 impl From<&conn_state::QueueRow> for FfiQueueRow {
@@ -70,39 +26,10 @@ impl From<&conn_state::QueueRow> for FfiQueueRow {
             entry_id: row.entry_id.clone(),
             run_id: row.run_id.clone(),
             message_id: row.message_id.clone(),
-            kind: match row.kind {
-                conn_state::QueueRowKind::Message => FfiQueueRowKind::Message,
-                conn_state::QueueRowKind::Annotation => FfiQueueRowKind::Annotation,
-            },
             text: row.text.clone(),
             created_at: row.created_at.clone(),
             created_by_agent: row.created_by_agent,
             attachments: row.attachments.iter().map(FfiAttachment::from).collect(),
-            annotation: row.annotation.as_ref().map(|a| FfiQueueAnnotation {
-                project_id: a.project_id.clone(),
-                id: a.id.clone(),
-                number: a.number,
-                comment: a.comment.clone(),
-                status: a.status.into(),
-                question: a.question,
-                page_label: a.page_label.clone(),
-                ids: a.ids.clone(),
-            }),
-        }
-    }
-}
-
-/// Fills in the annotation rows' page labels from the followed projects' annotation lists.
-pub(crate) fn label_pages(
-    rows: &mut [FfiQueueRow],
-    records: &std::collections::HashMap<String, Vec<conn_contract::AnnotationRecord>>,
-) {
-    for annotation in rows.iter_mut().filter_map(|row| row.annotation.as_mut()) {
-        if let Some(record) = records
-            .get(&annotation.project_id)
-            .and_then(|list| list.iter().find(|record| record.id == annotation.id))
-        {
-            annotation.page_label = conn_state::annotation_page_label(record);
         }
     }
 }
@@ -141,9 +68,7 @@ pub(crate) fn queue_call(request: &QueueRequest) -> Result<QueueCall, serde_json
             before_run_id,
         } => commands::reorder_queued_run(thread_id, run_id, before_run_id.as_deref()),
         QueueRequest::RemoveAnnotations(_)
-        | QueueRequest::UpdateAnnotation(_)
         | QueueRequest::CreateAnnotation(_)
-        | QueueRequest::EnqueueAnnotations(_)
         | QueueRequest::ClaimAnnotation(_)
         | QueueRequest::CompleteAnnotation(_)
         | QueueRequest::ReleaseAnnotation(_) => {
@@ -156,7 +81,7 @@ pub(crate) fn queue_call(request: &QueueRequest) -> Result<QueueCall, serde_json
 }
 
 /// `Send now`, as desktop picks it: steer the active run when there is one, else start the queued
-/// run (`ConnApp::promote_queued_message`). The same for message and annotation rows.
+/// run (`ConnApp::promote_queued_message`).
 pub(crate) fn send_now_command(
     thread_id: &str,
     run_id: &str,
@@ -234,70 +159,6 @@ mod tests {
         assert_eq!(start["runId"], json!("run-q"));
     }
 
-    fn annotation_row() -> FfiQueueRow {
-        FfiQueueRow::from(&conn_state::QueueRow {
-            entry_id: "turn-item:msg-a".to_owned(),
-            run_id: "run-a".to_owned(),
-            message_id: "msg-a".to_owned(),
-            kind: conn_state::QueueRowKind::Annotation,
-            text: "Rename the button".to_owned(),
-            attachments: Vec::new(),
-            created_at: "2026-12-06T12:00:00.000Z".to_owned(),
-            created_by_agent: false,
-            annotation: Some(conn_state::AnnotationRow {
-                project_id: "proj-1".to_owned(),
-                id: "ann-4".to_owned(),
-                number: 4,
-                comment: "Rename the button".to_owned(),
-                status: AnnotationStatus::InProgress,
-                question: true,
-                page_label: None,
-                ids: vec!["ann-4".to_owned()],
-            }),
-        })
-    }
-
-    #[test]
-    fn annotation_rows_cross_the_bridge_with_their_fields_and_page() {
-        let mut rows = vec![annotation_row()];
-        assert_eq!(rows[0].kind, FfiQueueRowKind::Annotation);
-        let annotation = rows[0].annotation.clone().expect("annotation");
-        assert_eq!(
-            (
-                annotation.number,
-                annotation.id.as_str(),
-                annotation.status,
-                annotation.question
-            ),
-            (4, "ann-4", FfiAnnotationStatus::InProgress, true)
-        );
-        let record: conn_contract::AnnotationRecord = conn_contract::from_json(json!({
-            "id": "ann-4", "comment": "c", "url": "https://example.test/settings",
-            "projectId": "proj-1", "number": 4, "revision": 1, "status": "in_progress",
-            "hasScreenshot": false, "createdAt": "2026-12-06T12:00:00Z"
-        }))
-        .expect("record");
-        let other_project =
-            std::collections::HashMap::from([("proj-2".to_owned(), vec![record.clone()])]);
-        label_pages(&mut rows, &other_project);
-        assert_eq!(
-            rows[0]
-                .annotation
-                .as_ref()
-                .and_then(|a| a.page_label.clone()),
-            None
-        );
-        let records = std::collections::HashMap::from([("proj-1".to_owned(), vec![record])]);
-        label_pages(&mut rows, &records);
-        assert_eq!(
-            rows[0]
-                .annotation
-                .as_ref()
-                .and_then(|a| a.page_label.as_deref()),
-            Some("example.test/settings")
-        );
-    }
-
     fn command_json(request: &QueueRequest) -> serde_json::Value {
         match queue_call(request).expect("builds") {
             QueueCall::Command(command) => conn_contract::to_json(&command),
@@ -335,34 +196,15 @@ mod tests {
         let start = command_json(&conn_state::send_now("t1", "run-a", None));
         assert_eq!(start["type"], json!("queued-run.start"));
 
-        let row = annotation_row();
         let (method, payload) = rpc(&QueueRequest::RemoveAnnotations(
             conn_contract::AnnotationRemoveInput {
                 project_id: "proj-1".to_owned(),
-                ids: row.annotation.map(|a| a.ids),
+                ids: Some(vec!["ann-4".to_owned()]),
                 scope: None,
             },
         ));
         assert_eq!(method, "annotations.remove");
         assert_eq!(payload, json!({ "projectId": "proj-1", "ids": ["ann-4"] }));
-
-        let (method, payload) = rpc(&QueueRequest::UpdateAnnotation(
-            conn_contract::AnnotationUpdateInput {
-                project_id: "proj-1".to_owned(),
-                id: "ann-4".to_owned(),
-                comment: "New".to_owned(),
-            },
-        ));
-        assert_eq!(method, "annotations.update");
-        assert_eq!(payload["comment"], json!("New"));
-
-        let (method, payload) = rpc(&conn_state::enqueue_annotations(
-            "proj-1",
-            "t1",
-            vec!["ann-4".to_owned()],
-        ));
-        assert_eq!(method, "annotations.enqueue");
-        assert_eq!(payload["annotationIds"], json!(["ann-4"]));
     }
 
     #[test]

@@ -2878,13 +2878,43 @@ impl Inner {
             .filter(|s| s.attachments_directory)
             .and(self.config.attachments_dir.as_ref())
             .map(|dir| J::Arr(vec![J::from(dir.display().to_string())]));
+        // T3 #51858: agy keeps both copies of a same-named server and renames the second
+        // `<name>_<hash>`, so drop servers the profile's own config already loads.
+        let profile_mcp: std::collections::HashSet<String> =
+            if self.config.flavor.driver == "antigravity" {
+                self.config
+                    .profile
+                    .as_deref()
+                    .map(crate::antigravity::profile_mcp_servers)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+        let filtered_mcp: Vec<McpServer>;
+        let mcp_servers = if profile_mcp.is_empty() {
+            self.config.mcp_servers.as_slice()
+        } else {
+            filtered_mcp = self
+                .config
+                .mcp_servers
+                .iter()
+                .filter(|server| !profile_mcp.contains(&server.name))
+                .cloned()
+                .collect();
+            filtered_mcp.as_slice()
+        };
         params
             .with("cwd", self.config.cwd.clone())
             .with_opt("additionalDirectories", directories)
-            .with("mcpServers", J::Arr(self.session_mcp_servers(initialize)))
+            .with(
+                "mcpServers",
+                J::Arr(self.session_mcp_servers(initialize, mcp_servers)),
+            )
             .with_opt(
                 "_meta",
-                setup.and_then(|s| (s.meta)(initialize, &self.config.mcp_servers)),
+                setup.and_then(|s| (s.meta)(initialize, mcp_servers)),
             )
     }
 
@@ -2892,10 +2922,10 @@ impl Inner {
     /// and the flavor sets `mcpOverHttp`; otherwise the stdio bridge, which every ACP agent
     /// must accept. T3's `acp` entry (MCP over ACP) is not built: an agent that offers `acp`
     /// gets the same as one that does not (no built flavor offers it).
-    fn session_mcp_servers(&self, initialize: &Value) -> Vec<J> {
+    fn session_mcp_servers(&self, initialize: &Value, servers: &[McpServer]) -> Vec<J> {
         mcp_entries(
             self.config.flavor,
-            &self.config.mcp_servers,
+            servers,
             &self.config.self_command,
             initialize,
         )
@@ -6370,6 +6400,173 @@ mod spawn_tests {
         }
         assert!(asked >= 1, "{asked}");
         assert!(session.inner.state.lock().await.profile_mcp_log.is_none());
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
+    }
+
+    /// T3 #51392: a plugin's MCP server (`config/plugins/<name>/mcp_config.json`) holds the first
+    /// prompt until `agy` reports `<plugin>_<server>` settled, even with no `config/mcp_config.json`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_profile_mcp_wait_waits_for_plugin_mcp_servers() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = ready.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, mut requests) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = tx.send(());
+                let status = if ready_flag.load(SeqCst) {
+                    "MCP_SERVER_STATUS_READY"
+                } else {
+                    "MCP_SERVER_STATUS_PENDING"
+                };
+                let body = format!(
+                    r#"{{"states":[{{"spec":{{"serverName":"slowprobe_srv"}},"status":"{status}"}}]}}"#
+                );
+                let mut buf = [0u8; 512];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+            }
+        });
+
+        let profile = std::env::temp_dir().join(format!(
+            "agy-plugin-wait-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        let plugin = profile.join("config/plugins/slowprobe");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), r#"{"name":"slowprobe"}"#).unwrap();
+        std::fs::write(
+            plugin.join("mcp_config.json"),
+            r#"{"mcpServers":{"srv":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        let log = crate::antigravity::profile_mcp_log_file(&profile);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(
+            &log,
+            format!(
+                "I1207 12:00:00.000000 50 server.go:1427] Language server listening on random port at {port} for HTTP\n"
+            ),
+        )
+        .unwrap();
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1"}}}),
+            ],
+            "/tmp",
+        );
+        let spawned_log = log.clone();
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                profile_mcp_log: Some(spawned_log.clone()),
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let mut cfg = config();
+        cfg.flavor = &crate::antigravity::ANTIGRAVITY;
+        cfg.instance_id = "antigravity".into();
+        cfg.profile = Some(profile.clone());
+        cfg.app_data = Some(profile.join("antigravity-acp"));
+        let (tx, _events) = mpsc::channel(64);
+        let (session, _) =
+            AcpSession::open_with(cfg, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+
+        let inner = session.inner.clone();
+        let wait = tokio::spawn(async move { inner.await_profile_mcp_servers("run").await });
+        requests.recv().await.unwrap();
+        assert!(!wait.is_finished());
+        ready.store(true, SeqCst);
+        wait.await.unwrap().unwrap();
+        assert!(session.inner.state.lock().await.profile_mcp_log.is_none());
+        session.close().await;
+        std::fs::remove_dir_all(&profile).unwrap();
+    }
+
+    /// T3 #51858: Antigravity's `session/new` and `session/load` drop MCP servers that the
+    /// profile's own `mcp_config.json` already loads so `agy` does not keep a duplicate copy.
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_setup_params_omits_antigravity_profile_mcp_servers() {
+        let profile = std::env::temp_dir().join(format!(
+            "agy-mcp-dedupe-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(profile.join("config")).unwrap();
+        std::fs::write(
+            profile.join("config/mcp_config.json"),
+            r#"{"mcpServers":{"echoes":{"command":"x"}}}"#,
+        )
+        .unwrap();
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                    "result": {"protocolVersion": 1, "agentCapabilities": {}}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": {"sessionId": "s1"}}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                writer: writer.into(),
+                events,
+                profile_mcp_log: None,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+        let server = |name: &str| McpServer {
+            name: name.into(),
+            url: format!("http://127.0.0.1:9999/{name}"),
+            headers: Vec::new(),
+            device_tools: false,
+        };
+        let mut cfg = config();
+        cfg.flavor = &crate::antigravity::ANTIGRAVITY;
+        cfg.instance_id = "antigravity".into();
+        cfg.profile = Some(profile.clone());
+        cfg.app_data = Some(profile.join("antigravity-acp"));
+        cfg.mcp_servers = vec![server("t3-code"), server("echoes"), server("other")];
+        let (tx, _events) = mpsc::channel(64);
+        let (session, _) =
+            AcpSession::open_with(cfg, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .unwrap();
+        let init = serde_json::json!({});
+        for load in [None, Some("sess-1")] {
+            let params: Value =
+                serde_json::to_value(session.inner.session_setup_params(&init, load)).unwrap();
+            let names: Vec<&str> = params["mcpServers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, vec!["t3-code", "other"]);
+        }
         session.close().await;
         std::fs::remove_dir_all(&profile).unwrap();
     }

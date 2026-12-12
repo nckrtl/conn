@@ -83,6 +83,9 @@ pub(super) struct Sub {
     native_turns: Vec<String>,
     /// `nextProviderTurnOrdinals` for the child's provider thread.
     last_turn_ordinal: u32,
+    /// Re-attached on a fresh session after a restart or idle release; skips the placeholder
+    /// `child_root` node so its next turn gets its own root node.
+    resumed: bool,
     started_at: String,
     item_id: String,
     item_ordinal: u32,
@@ -287,6 +290,7 @@ struct Registration<'a> {
     effort: Option<Value>,
     ordinal: u32,
     emit_prompt: bool,
+    resumed: bool,
 }
 
 /// One `emitSubagentTaskUpdate`.
@@ -615,6 +619,7 @@ impl<E: Env> Mapper<E> {
             child_thread_id: child_thread_id.clone(),
             native_turns: Vec::new(),
             last_turn_ordinal: 0,
+            resumed: r.resumed,
             started_at: now.clone(),
             item_id: ids::turn_item_from_item(DRIVER, &r.native_item),
             item_ordinal,
@@ -622,10 +627,17 @@ impl<E: Env> Mapper<E> {
             seq: self.subagent_seq,
         };
         self.subagents.insert(r.native_thread.to_owned(), sub);
-        push_event(
-            out,
-            json!({"type": "app_thread.created", "appThread": child_thread}),
-        );
+        if r.resumed {
+            push_event(
+                out,
+                json!({"type": "app_thread.created", "appThread": child_thread, "createOnly": true}),
+            );
+        } else {
+            push_event(
+                out,
+                json!({"type": "app_thread.created", "appThread": child_thread}),
+            );
+        }
         push_event(
             out,
             json!({"type": "node.updated", "node": {
@@ -637,17 +649,20 @@ impl<E: Env> Mapper<E> {
                 "checkpointScopeId": null, "startedAt": now, "completedAt": null,
             }}),
         );
-        push_event(
-            out,
-            json!({"type": "node.updated", "node": {
-                "id": child_root, "threadId": child_thread_id, "runId": null,
-                "parentNodeId": null, "rootNodeId": child_root, "kind": "root_turn",
-                "status": "running", "countsForRun": false,
-                "providerThreadId": provider_thread_id, "providerTurnId": null,
-                "nativeItemRef": ref_strong(&r.native_item), "runtimeRequestId": null,
-                "checkpointScopeId": null, "startedAt": now, "completedAt": null,
-            }}),
-        );
+        // A resumed child's next turn gets its own root node.
+        if !r.resumed {
+            push_event(
+                out,
+                json!({"type": "node.updated", "node": {
+                    "id": child_root, "threadId": child_thread_id, "runId": null,
+                    "parentNodeId": null, "rootNodeId": child_root, "kind": "root_turn",
+                    "status": "running", "countsForRun": false,
+                    "providerThreadId": provider_thread_id, "providerTurnId": null,
+                    "nativeItemRef": ref_strong(&r.native_item), "runtimeRequestId": null,
+                    "checkpointScopeId": null, "startedAt": now, "completedAt": null,
+                }}),
+            );
+        }
         push_event(
             out,
             json!({"type": "provider_thread.updated", "providerThread": provider_thread}),
@@ -743,6 +758,7 @@ impl<E: Env> Mapper<E> {
                     effort: item.get("reasoningEffort").cloned(),
                     ordinal: u32::try_from(index + 1).unwrap_or(u32::MAX),
                     emit_prompt: true,
+                    resumed: false,
                 },
                 out,
             );
@@ -752,10 +768,21 @@ impl<E: Env> Mapper<E> {
     /// `registerSubagentActivity`.
     fn subagent_activity(&mut self, turn_id: Option<&str>, item: &Value, out: &mut Vec<Out>) {
         let native_thread = item["agentThreadId"].as_str().unwrap_or_default();
-        if item["kind"] == "started" {
+        // A fresh session (server restart, idle release) sees an existing child only as interacted.
+        let resumed = item["kind"] == "interacted" && !self.subagents.contains_key(native_thread);
+        if item["kind"] == "started" || resumed {
             let Some(context) = turn_id.and_then(|t| self.turns.get(t)) else {
                 return;
             };
+            // A child can message its root, which is never one of its subagents.
+            let is_root_thread = context.native_thread_id == native_thread
+                || self
+                    .turns
+                    .values()
+                    .any(|t| t.subagent.is_none() && t.native_thread_id == native_thread);
+            if resumed && is_root_thread {
+                return;
+            }
             let root = context.root_node_id.clone();
             let ordinal = self
                 .subagents
@@ -776,6 +803,7 @@ impl<E: Env> Mapper<E> {
                     effort: None,
                     ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
                     emit_prompt: false,
+                    resumed,
                 },
                 out,
             );
@@ -845,8 +873,15 @@ impl<E: Env> Mapper<E> {
             return;
         }
         let kind = item["type"].as_str().unwrap_or_default();
-        // Child lifecycle notifications outlive the parent's turn context.
-        if kind == "subAgentActivity" && item["kind"] != "started" {
+        // Child lifecycle notifications outlive the parent's turn context. An unknown
+        // interacted child still needs it, to register on this session.
+        if kind == "subAgentActivity"
+            && item["kind"] != "started"
+            && (item["kind"] != "interacted"
+                || item["agentThreadId"]
+                    .as_str()
+                    .is_some_and(|id| self.subagents.contains_key(id)))
+        {
             self.subagent_activity(None, item, out);
             return;
         }
@@ -941,7 +976,7 @@ impl<E: Env> Mapper<E> {
         let ordinal = sub.last_turn_ordinal.saturating_add(1).max(1);
         sub.last_turn_ordinal = ordinal;
         let provider_turn_id = ids::provider_turn_id(DRIVER, native_turn);
-        let node_id = if ordinal == 1 {
+        let node_id = if ordinal == 1 && !sub.resumed {
             sub.child_root.clone()
         } else {
             ids::node_from_item(DRIVER, &format!("{native_turn}:thread-root"))

@@ -287,6 +287,28 @@ pub trait Session: Send + Sync {
         input: ResumeThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>>;
 
+    /// Loads an existing native thread to continue a run a server restart cut off
+    /// (`resumeThread` with `restartContinuationRunId`). Defaults to [`Session::resume_thread`].
+    fn resume_restart_thread(
+        &self,
+        input: ResumeThreadInput,
+        _restart_continuation_run_id: RunId,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        self.resume_thread(input)
+    }
+
+    /// Stops what a restart load keeps running for `run_id`, once that run ended for good before
+    /// its turn started (`endRestartLoad`). A load for another run is left alone.
+    fn end_restart_load(&self, _input: RestartLoadInput) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    /// Hands the restart load of `run_id` to `retry_run_id`, the run that retries its failed
+    /// start (`retryRestartLoad`).
+    fn retry_restart_load(&self, _input: RetryRestartLoadInput) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
     /// Sends one user message and starts a turn. Ends with [`ProviderEvent::TurnTerminal`].
     fn start_turn(&self, input: TurnInput) -> BoxFuture<'_, ProviderResult<()>>;
 
@@ -772,6 +794,21 @@ pub struct ResumeThreadInput {
     pub thread_id: Option<ThreadId>,
     pub model_selection: Option<ModelSelection>,
     pub runtime_policy: Option<RuntimePolicy>,
+}
+
+/// [`Session::end_restart_load`]'s input.
+#[derive(Clone, Debug)]
+pub struct RestartLoadInput {
+    pub provider_thread: ProviderThread,
+    pub run_id: RunId,
+}
+
+/// [`Session::retry_restart_load`]'s input.
+#[derive(Clone, Debug)]
+pub struct RetryRestartLoadInput {
+    pub provider_thread: ProviderThread,
+    pub run_id: RunId,
+    pub retry_run_id: RunId,
 }
 
 /// `ProviderAdapterV2TurnMessage`.

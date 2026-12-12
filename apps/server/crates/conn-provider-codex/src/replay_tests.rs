@@ -1033,6 +1033,97 @@ fn a_stops_lineage_reaches_a_settled_subagents_terminal() {
 }
 
 #[test]
+fn resumed_child_thread_keeps_updating_on_interacted_after_restart() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
+    let registered = feed(
+        &mut mapper,
+        &[
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu",
+            "item": {"type": "subAgentActivity", "id": "a2", "kind": "interacted",
+                "agentThreadId": "child-1", "agentPath": "/root/helper"}}}),
+        ],
+    );
+    let created: Vec<_> = registered
+        .iter()
+        .filter_map(|o| match o {
+            Out::Event(conn_provider::ProviderEvent::AppThreadCreated {
+                app_thread,
+                create_only,
+            }) => Some((app_thread, *create_only)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "expected one resumed app_thread.created");
+    assert_eq!(created[0].1, Some(true), "resumed child must be createOnly");
+    let child_thread_id = conn_contract::to_json(created[0].0)["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let placeholder_root = registered.iter().any(|o| match o {
+        Out::Event(conn_provider::ProviderEvent::NodeUpdated { node }) => {
+            let n = conn_contract::to_json(node);
+            n["threadId"] == child_thread_id && n["kind"] == "root_turn"
+        }
+        _ => false,
+    });
+    assert!(
+        !placeholder_root,
+        "resumed child must not emit a placeholder root_turn node"
+    );
+
+    let child_turn = feed(
+        &mut mapper,
+        &[
+            json!({"method": "turn/started", "params": {"threadId": "child-1",
+                "turn": {"id": "ct-2", "status": "inProgress", "startedAt": 10}}}),
+            json!({"method": "item/completed", "params": {"threadId": "child-1", "turnId": "ct-2",
+                "item": {"type": "agentMessage", "id": "m2", "text": "SECOND_DONE"}}}),
+            json!({"method": "turn/completed", "params": {"threadId": "child-1",
+                "turn": {"id": "ct-2", "status": "completed", "completedAt": 12}}}),
+        ],
+    );
+    let has_reply = child_turn.iter().any(|o| match o {
+        Out::Event(conn_provider::ProviderEvent::MessageUpdated { message }) => {
+            let m = conn_contract::to_json(message);
+            m["threadId"] == child_thread_id && m["text"] == "SECOND_DONE"
+        }
+        _ => false,
+    });
+    assert!(
+        has_reply,
+        "resumed child must emit its post-restart assistant reply"
+    );
+}
+
+#[test]
+fn interacted_targeting_root_thread_is_not_registered_as_child() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let mut mapper = Mapper::new(FixedEnv::default());
+    let ts: Value = serde_json::from_str(&read(format!("{dir}/testdata/ts/simple.json"))).unwrap();
+    mapper.begin_turn("th", &turn_input(&ts["startTurn"][0]));
+    let _ = mapper.turn_start_result("th", &json!({"turn": {"id": "tu", "startedAt": null}}));
+    let outs = feed(
+        &mut mapper,
+        &[
+            json!({"method": "item/completed", "params": {"threadId": "th", "turnId": "tu",
+            "item": {"type": "subAgentActivity", "id": "a-root", "kind": "interacted",
+                "agentThreadId": "th", "agentPath": "/root"}}}),
+        ],
+    );
+    assert!(
+        !outs.iter().any(|o| matches!(
+            o,
+            Out::Event(conn_provider::ProviderEvent::AppThreadCreated { .. })
+        )),
+        "messaging the root thread must never register it as a child"
+    );
+}
+
+#[test]
 fn deferred_mcp_app_uses_t3s_failed_cli_result() {
     let recording: Value = serde_json::from_str(include_str!("../testdata/mcp-app.json")).unwrap();
     let saved: Value = serde_json::from_str(include_str!("../testdata/ts/simple.json")).unwrap();

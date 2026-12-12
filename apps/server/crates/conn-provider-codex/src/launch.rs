@@ -510,6 +510,35 @@ pub fn thread_load_selection(selection: &ModelSelection) -> ModelSelection {
 /// `turn/start` params (`buildCodexTurnStartParams`), without Cyber Access and app context.
 /// `t3_tools` is set when the thread has T3's MCP server: the turn then carries T3's
 /// `additionalContext`. `catalog` is the live model catalog, for the default effort.
+/// `codexLoadPermissions`: a run's permissions as `thread/resume` takes them. Codex continues an
+/// active goal on load with the thread's last permissions, before the run's turn can set them. A
+/// load takes a sandbox mode only, so any sandbox other than full access loads `read-only`.
+pub fn load_permissions(policy: &RuntimePolicy) -> serde_json::Map<String, Value> {
+    let runtime_mode = to_json(&policy.runtime_mode);
+    let (approval, reviewer, sandbox) =
+        runtime_mode_defaults(runtime_mode.as_str().unwrap_or("full-access"));
+    let approval = policy.approval_policy.clone().unwrap_or(approval);
+    let sandbox = policy
+        .sandbox_policy
+        .as_ref()
+        .map(decode_sandbox_policy)
+        .unwrap_or(sandbox);
+    let mut map = serde_json::Map::new();
+    map.insert("approvalsReviewer".into(), json!(reviewer));
+    if !approval.is_null() {
+        map.insert("approvalPolicy".into(), approval);
+    }
+    if !sandbox.is_null() {
+        let mode = if sandbox["type"] == "dangerFullAccess" {
+            "danger-full-access"
+        } else {
+            "read-only"
+        };
+        map.insert("sandbox".into(), json!(mode));
+    }
+    map
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the turn/start inputs of buildCodexTurnStartParams"

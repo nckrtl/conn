@@ -9,12 +9,14 @@ use std::{
     time::Duration,
 };
 
-use conn_contract::{ProviderInstanceId, ProviderSessionId, ProviderThread, from_json, to_json};
+use conn_contract::{
+    ProviderInstanceId, ProviderSessionId, ProviderThread, RunId, from_json, to_json,
+};
 use conn_provider::{
     BoxFuture, Closed, EnsureThreadInput, ForkThreadInput, InjectHistoryInput, InterruptInput,
-    McpServer, ProviderError, ProviderEvent, ProviderResult, ResumeThreadInput, RollbackTarget,
-    RollbackThreadInput, RuntimeRequestResponse, Session, SteerInput, ThreadSnapshot, TurnInput,
-    UploadFeedbackInput,
+    McpServer, ProviderError, ProviderEvent, ProviderResult, RestartLoadInput, ResumeThreadInput,
+    RetryRestartLoadInput, RollbackTarget, RollbackThreadInput, RuntimeRequestResponse, Session,
+    SteerInput, ThreadSnapshot, TurnInput, UploadFeedbackInput,
 };
 use conn_provider_support::ids::{self, Env, SystemEnv, iso_from_ms};
 use serde_json::{Value, json};
@@ -101,6 +103,36 @@ struct Inner {
     abandon: Notify,
 }
 
+/// How long `start_native_turn` waits for an orphan goal turn Codex started on load to end.
+const ORPHAN_TURN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A thread loaded to continue a run a server restart cut off, until that run's turn starts.
+#[derive(Clone, Debug)]
+struct RestartLoad {
+    run_id: String,
+    loaded: bool,
+    ended: bool,
+}
+
+/// A turn no run owns on a thread, until Codex reports its end (`turn/completed` or close).
+struct OrphanTurn {
+    native_turn_id: String,
+    ended: tokio::sync::watch::Sender<bool>,
+}
+
+/// `isCodexGoalsUnsupportedError`: how a Codex without goals answers a goal request.
+fn is_goals_unsupported_error(err: &CallError) -> bool {
+    match err {
+        CallError::Rpc(rpc) => {
+            rpc.code == -32601
+                || (rpc.code == -32600
+                    && (rpc.message == "goals feature is disabled"
+                        || rpc.message.starts_with("Invalid request: unknown variant")))
+        }
+        _ => false,
+    }
+}
+
 struct State {
     mapper: Mapper<SystemEnv>,
     events: Option<mpsc::Sender<ProviderEvent>>,
@@ -128,9 +160,119 @@ struct State {
     /// The goal grace timers and expiry pauses running; close cancels them. Finished ones are
     /// dropped at each spawn, and a session holds one goal run at a time.
     goal_tasks: Vec<tokio::task::AbortHandle>,
+    /// Threads loaded to continue a run a server restart cut off (`restartLoads`).
+    restart_loads: HashMap<String, RestartLoad>,
+    /// Turns no run owns on each thread, until Codex reports their end (`orphanTurns`).
+    orphan_turns: HashMap<String, OrphanTurn>,
 }
 
 impl CodexSession {
+    async fn resume_thread_inner(
+        &self,
+        input: ResumeThreadInput,
+        restart_continuation_run_id: Option<RunId>,
+    ) -> ProviderResult<ProviderThread> {
+        let inner = &self.inner;
+        let native = native_thread_id(&input.provider_thread)
+            .ok_or_else(|| failed("resume_thread", "provider thread has no native Codex id"))?;
+        let row = to_json(&input.provider_thread);
+        let app_thread = input
+            .thread_id
+            .as_ref()
+            .map(|t| t.as_str().to_owned())
+            .or_else(|| row["appThreadId"].as_str().map(str::to_owned));
+        let load_permissions = restart_continuation_run_id
+            .as_ref()
+            .zip(input.runtime_policy.as_ref())
+            .map(|(_, policy)| launch::load_permissions(policy));
+        let tracked_run_id = {
+            let mut state = inner.lock();
+            state.thread = Some((native.clone(), None));
+            state.app_thread_id = app_thread.clone();
+            state
+                .mapper
+                .remember_root_thread(&native, row.clone(), false);
+            // A Stop whose pause Codex rejected keeps its ended load through a reload of the same
+            // thread. It counts as not loaded until Codex accepts this load or starts a turn on it.
+            let stopped_load = state
+                .restart_loads
+                .get(&native)
+                .filter(|l| l.ended)
+                .cloned();
+            let restart_load = match (stopped_load, restart_continuation_run_id) {
+                (Some(mut stopped), _) => {
+                    stopped.loaded = false;
+                    Some(stopped)
+                }
+                (None, Some(run_id)) => Some(RestartLoad {
+                    run_id: run_id.as_str().to_owned(),
+                    loaded: false,
+                    ended: false,
+                }),
+                (None, None) => None,
+            };
+            let tracked = restart_load.as_ref().map(|l| l.run_id.clone());
+            if let Some(load) = restart_load {
+                state.restart_loads.insert(native.clone(), load);
+            } else {
+                state.restart_loads.remove(&native);
+            }
+            state.mapper.hold_goal_updates(&native);
+            tracked
+        };
+        let model = inner.thread_model(input.model_selection.as_ref());
+        let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
+        let result = inner
+            .resume_with_options(
+                &native,
+                app_thread.as_deref(),
+                cwd.as_deref(),
+                &model,
+                true,
+                None,
+                None,
+                load_permissions,
+            )
+            .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                let outs = inner.lock().mapper.release_goal_updates(&native);
+                inner.deliver(outs).await;
+                return Err(error);
+            }
+        };
+        let mut row = row;
+        row["providerSessionId"] = json!(inner.id);
+        row["providerInstanceId"] = json!(inner.instance_id);
+        row["status"] = json!("idle");
+        row["nativeThreadRef"] = json!({
+            "driver": DRIVER,
+            "nativeId": result["thread"]["id"].as_str().unwrap_or(&native),
+            "strength": "strong"
+        });
+        row["updatedAt"] = json!(codex_time(&result["thread"]["updatedAt"]));
+        let (outs, resumed) = {
+            let mut state = inner.lock();
+            if let Some(ref run_id) = tracked_run_id
+                && let Some(load) = state.restart_loads.get_mut(&native)
+                && load.run_id == *run_id
+            {
+                load.loaded = true;
+            }
+            state
+                .mapper
+                .remember_root_thread(&native, row.clone(), false);
+            let outs = state.mapper.release_goal_updates(&native);
+            (
+                outs,
+                state.mapper.root_thread(&native).cloned().unwrap_or(row),
+            )
+        };
+        inner.deliver(outs).await;
+        from_json(resumed).map_err(|e| failed("resume_thread", e.to_string()))
+    }
+
     async fn start_turn_inner(&self, input: TurnInput) -> ProviderResult<()> {
         let inner = &self.inner;
         if inner.lock().closed {
@@ -211,8 +353,10 @@ impl CodexSession {
                 .await?;
         }
         if let Some(command) = goal {
+            inner.lock().restart_loads.remove(&native);
             return self.run_goal_command(&native, &input, command).await;
         }
+        let continues_restart_goal = inner.continues_restart_load(&input, &native).await?;
         // A restart continuation starts the native turn without input: Codex resumes on
         // its own (`startTurn`, `restartContinuationOfRunId`).
         let codex_input = if input.restart_continuation_of_run_id.is_some() {
@@ -226,7 +370,13 @@ impl CodexSession {
             .await
             .map_err(|detail| ProviderError::Protocol { detail })?
         };
-        self.start_native_turn(&native, &input, codex_input).await
+        let result = self
+            .start_native_turn(&native, &input, codex_input, continues_restart_goal)
+            .await;
+        if result.is_ok() {
+            inner.lock().restart_loads.remove(&native);
+        }
+        result
     }
 
     /// `startNativeTurn`: `turn/start` with this input on the loaded thread.
@@ -235,6 +385,7 @@ impl CodexSession {
         native: &str,
         input: &TurnInput,
         codex_input: Value,
+        continues_restart_goal: bool,
     ) -> ProviderResult<()> {
         let inner = &self.inner;
         let run_id = input.run_id.as_str();
@@ -295,9 +446,70 @@ impl CodexSession {
                 ..ToolAvailability::default()
             });
         let catalog = crate::lock(&inner.catalog).clone();
+        // An orphan turn can start, and the goal can end or change, at any point before the
+        // request. Read both again after each wait and mark the request sent in the same step.
+        let mut effective_input = codex_input.clone();
+        let mut restart_objective: Option<String> = None;
+        loop {
+            let orphan_rx = inner
+                .lock()
+                .orphan_turns
+                .get(native)
+                .map(|o| o.ended.subscribe());
+            if let Some(mut rx) = orphan_rx {
+                let wait_orphan = async {
+                    if *rx.borrow_and_update() {
+                        return Ok(());
+                    }
+                    let _ = rx.changed().await;
+                    Ok(())
+                };
+                let waited = inner
+                    .unless_abandoned(run_id, async {
+                        match tokio::time::timeout(ORPHAN_TURN_TIMEOUT, wait_orphan).await {
+                            Ok(res) => res,
+                            Err(_) => Err(ProviderError::Protocol {
+                                detail: format!(
+                                    "Codex did not report the end of the turn it started on load within {}s; the new turn was not started.",
+                                    ORPHAN_TURN_TIMEOUT.as_secs()
+                                ),
+                            }),
+                        }
+                    })
+                    .await;
+                waited?;
+                continue;
+            }
+            let active_goal = if continues_restart_goal {
+                inner.lock().mapper.active_goal(native)
+            } else {
+                None
+            };
+            let next_objective = active_goal
+                .as_ref()
+                .and_then(|g| g["objective"].as_str())
+                .map(str::to_owned);
+            if next_objective == restart_objective {
+                break;
+            }
+            restart_objective = next_objective;
+            effective_input = match active_goal {
+                Some(goal) => {
+                    let text = mapper::with_restart_goal_context(&input.message.text, &goal);
+                    launch::prepare_input(
+                        &text,
+                        &input.message.attachments,
+                        inner.attachments_dir.as_deref(),
+                    )
+                    .await
+                    .map_err(|detail| ProviderError::Protocol { detail })?
+                }
+                None => codex_input.clone(),
+            };
+        }
         let mut params = launch::turn_start_params(
             native,
-            codex_input,
+            effective_input,
             &input.runtime_policy,
             &input.model_selection,
             &catalog,
@@ -655,7 +867,8 @@ impl CodexSession {
         let mut started = false;
         let result = async {
             let goal_version_before = inner.lock().mapper.goal_version();
-            self.start_native_turn(native, input, codex_input).await?;
+            self.start_native_turn(native, input, codex_input, false)
+                .await?;
             started = true;
             let set = |status: &'static str| async move {
                 inner.ensure_not_abandoned(run_id)?;
@@ -770,6 +983,8 @@ impl CodexSession {
                 sent_context: Value::Null,
                 compacted_thread: None,
                 goal_tasks: Vec::new(),
+                restart_loads: HashMap::new(),
+                orphan_turns: HashMap::new(),
             }),
             progressed: Notify::new(),
             abandon: Notify::new(),
@@ -960,15 +1175,44 @@ impl Inner {
                     });
                 }
                 Out::StopOrphanGoalTurn { thread, turn } => {
+                    let keeps_goal = {
+                        let mut state = self.lock();
+                        let stop_in_flight = state.mapper.goal_stop_in_flight(&thread);
+                        let keeps_goal = if let Some(load) = state.restart_loads.get_mut(&thread) {
+                            if load.ended {
+                                // This turn shows that Codex accepted a load whose run ended.
+                                load.loaded = true;
+                                false
+                            } else {
+                                !stop_in_flight
+                            }
+                        } else {
+                            false
+                        };
+                        if let Some(prev) = state.orphan_turns.remove(&thread) {
+                            let _ = prev.ended.send(true);
+                        }
+                        let (tx, _rx) = tokio::sync::watch::channel(false);
+                        state.orphan_turns.insert(
+                            thread.clone(),
+                            OrphanTurn {
+                                native_turn_id: turn.clone(),
+                                ended: tx,
+                            },
+                        );
+                        keeps_goal
+                    };
                     let server = Arc::clone(&self.server);
                     tokio::spawn(async move {
-                        // A failed pause still stops the turn.
-                        let _ = server
-                            .request(
-                                "thread/goal/set",
-                                json!({"threadId": thread, "status": "paused"}),
-                            )
-                            .await;
+                        if !keeps_goal {
+                            // A failed pause still stops the turn.
+                            let _ = server
+                                .request(
+                                    "thread/goal/set",
+                                    json!({"threadId": thread, "status": "paused"}),
+                                )
+                                .await;
+                        }
                         interrupt(server, thread, turn).await;
                     });
                 }
@@ -1149,6 +1393,169 @@ impl Inner {
         Ok(native)
     }
 
+    /// Resolves any tracked orphan turn on `native` (matching `turn_id` when given).
+    fn end_orphan_turn(&self, native: &str, turn_id: Option<&str>) {
+        let mut state = self.lock();
+        let matches = state
+            .orphan_turns
+            .get(native)
+            .is_some_and(|o| turn_id.is_none_or(|id| o.native_turn_id == id));
+        if matches && let Some(orphan) = state.orphan_turns.remove(native) {
+            let _ = orphan.ended.send(true);
+        }
+    }
+
+    /// Reads the thread's goal if Codex has not reported it yet (`readUnreportedGoal`).
+    /// A Codex without goals is treated as having no goal.
+    async fn read_unreported_goal(&self, native: &str) -> ProviderResult<()> {
+        if self.lock().mapper.has_goal_known(native) {
+            return Ok(());
+        }
+        let answer = match self
+            .server
+            .request("thread/goal/get", json!({ "threadId": native }))
+            .await
+        {
+            Ok(val) => val,
+            Err(err) if is_goals_unsupported_error(&err) => json!({ "goal": null }),
+            Err(err) => {
+                let state = self.lock();
+                if !state.closed && state.mapper.has_goal_known(native) {
+                    return Ok(());
+                }
+                return Err(call_failed("thread/goal/get")(err));
+            }
+        };
+        let outs = {
+            let mut state = self.lock();
+            if state.mapper.has_goal_known(native) {
+                Vec::new()
+            } else {
+                state.mapper.set_goal(native, &answer["goal"])
+            }
+        };
+        self.deliver(outs).await;
+        Ok(())
+    }
+
+    /// Ends a restart load whose run did not take the goal over (`endRestartLoad`).
+    async fn end_restart_load_inner(&self, native: &str, expected_run_id: &str, run_ended: bool) {
+        {
+            let mut state = self.lock();
+            let Some(load) = state.restart_loads.get_mut(native) else {
+                return;
+            };
+            if load.run_id != expected_run_id {
+                return;
+            }
+            if !load.loaded {
+                if run_ended {
+                    load.ended = true;
+                } else {
+                    state.restart_loads.remove(native);
+                }
+                return;
+            }
+            state.mapper.hold_goal_updates(native);
+        }
+        let result: ProviderResult<()> = async {
+            self.read_unreported_goal(native).await?;
+            let (owned, active) = {
+                let state = self.lock();
+                let owned = state
+                    .restart_loads
+                    .get(native)
+                    .is_some_and(|l| l.run_id == expected_run_id);
+                let active = state.mapper.goal_status(native).as_deref() == Some("active");
+                (owned, active)
+            };
+            if !owned {
+                return Ok(());
+            }
+            if active {
+                let version = self.lock().mapper.goal_version();
+                let answer = self
+                    .server
+                    .request(
+                        "thread/goal/set",
+                        json!({ "threadId": native, "status": "paused" }),
+                    )
+                    .await
+                    .map_err(call_failed("thread/goal/set"))?;
+                self.lock()
+                    .mapper
+                    .store_goal_answer(native, &answer["goal"], version);
+            }
+            let mut state = self.lock();
+            if state
+                .restart_loads
+                .get(native)
+                .is_some_and(|l| l.run_id == expected_run_id)
+            {
+                state.restart_loads.remove(native);
+            }
+            Ok(())
+        }
+        .await;
+        if result.is_err() {
+            let mut state = self.lock();
+            if let Some(load) = state.restart_loads.get_mut(native)
+                && load.run_id == expected_run_id
+            {
+                if run_ended {
+                    load.ended = true;
+                }
+                if !load.ended {
+                    state.restart_loads.remove(native);
+                }
+            }
+        }
+        let outs = self.lock().mapper.release_goal_updates(native);
+        self.deliver(outs).await;
+    }
+
+    /// Whether a turn continues the goal for a run a restart cut off (`continuesRestartLoad`).
+    async fn continues_restart_load(
+        &self,
+        input: &TurnInput,
+        native: &str,
+    ) -> ProviderResult<bool> {
+        let load = self.lock().restart_loads.get(native).cloned();
+        let should_end = match &load {
+            Some(l) if l.ended && l.loaded => true,
+            Some(l)
+                if input.restart_continuation_of_run_id.is_none()
+                    && l.run_id != input.run_id.as_str() =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if should_end {
+            if let Some(l) = load {
+                self.end_restart_load_inner(native, &l.run_id, false).await;
+                if self
+                    .lock()
+                    .restart_loads
+                    .get(native)
+                    .is_some_and(|cur| cur.run_id == l.run_id)
+                {
+                    return Err(ProviderError::Protocol {
+                        detail:
+                            "Codex did not pause the stopped goal; the new turn was not started."
+                                .into(),
+                    });
+                }
+            }
+            return Ok(false);
+        }
+        if load.is_none() {
+            return Ok(false);
+        }
+        self.read_unreported_goal(native).await?;
+        Ok(true)
+    }
+
     /// `thread/resume`, unarchiving the thread once when Codex reports it archived. Without
     /// `force`, a thread the app-server already holds (started, resumed or forked on it) is
     /// used as is: TS starts a turn on a thread it forked without resuming it, but its
@@ -1161,7 +1568,7 @@ impl Inner {
         model: &launch::ThreadModel,
         force: bool,
     ) -> ProviderResult<Value> {
-        self.resume_with_stdio(native, app_thread, cwd, model, force, None, None)
+        self.resume_with_options(native, app_thread, cwd, model, force, None, None, None)
             .await
     }
 
@@ -1178,6 +1585,34 @@ impl Inner {
         force: bool,
         preloaded_stdio: Option<&[String]>,
         prewatched_closes: Option<&mut tokio::sync::broadcast::Receiver<String>>,
+    ) -> ProviderResult<Value> {
+        self.resume_with_options(
+            native,
+            app_thread,
+            cwd,
+            model,
+            force,
+            preloaded_stdio,
+            prewatched_closes,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "thread resume parameters plus optional pre-read stdio MCP servers, close watcher, and load permissions"
+    )]
+    async fn resume_with_options(
+        &self,
+        native: &str,
+        app_thread: Option<&str>,
+        cwd: Option<&str>,
+        model: &launch::ThreadModel,
+        force: bool,
+        preloaded_stdio: Option<&[String]>,
+        prewatched_closes: Option<&mut tokio::sync::broadcast::Receiver<String>>,
+        load_permissions: Option<serde_json::Map<String, Value>>,
     ) -> ProviderResult<Value> {
         // Another session that owns the thread (a closed one waiting for its subagent) keeps
         // its frames until Codex accepts the resume: a completion sent before a refusal reaches
@@ -1199,6 +1634,13 @@ impl Inner {
         };
         params["threadId"] = json!(native);
         params["excludeTurns"] = json!(true);
+        if let Some(perms) = load_permissions
+            && let Some(obj) = params.as_object_mut()
+        {
+            for (k, v) in perms {
+                obj.insert(k, v);
+            }
+        }
         let claim = self.server.claim_route(native, &self.inbox);
         let mut own_closes;
         let closes = match prewatched_closes {
@@ -1334,6 +1776,11 @@ async fn drive(inner: std::sync::Weak<Inner>, mut rx: mpsc::Receiver<SessionMsg>
         if let SessionMsg::Frame(crate::protocol::Inbound::Notification { method, params }) = &msg
             && let Some(thread) = params["threadId"].as_str()
         {
+            if method == "turn/completed" {
+                inner.end_orphan_turn(thread, params["turn"]["id"].as_str());
+            } else if method == "thread/closed" {
+                inner.end_orphan_turn(thread, None);
+            }
             let context = {
                 let mut state = inner.lock();
                 if method == "item/completed"
@@ -2227,57 +2674,43 @@ impl Session for CodexSession {
         &self,
         input: ResumeThreadInput,
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
+        Box::pin(async move { self.resume_thread_inner(input, None).await })
+    }
+
+    fn resume_restart_thread(
+        &self,
+        input: ResumeThreadInput,
+        restart_continuation_run_id: RunId,
+    ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
-            let inner = &self.inner;
-            let native = native_thread_id(&input.provider_thread)
-                .ok_or_else(|| failed("resume_thread", "provider thread has no native Codex id"))?;
-            let row = to_json(&input.provider_thread);
-            let app_thread = input
-                .thread_id
-                .as_ref()
-                .map(|t| t.as_str().to_owned())
-                .or_else(|| row["appThreadId"].as_str().map(str::to_owned));
-            {
-                let mut state = inner.lock();
-                state.thread = Some((native.clone(), None));
-                state.app_thread_id = app_thread.clone();
-                state
-                    .mapper
-                    .remember_root_thread(&native, row.clone(), false);
-                state.mapper.hold_goal_updates(&native);
-            }
-            let model = inner.thread_model(input.model_selection.as_ref());
-            let cwd = input.runtime_policy.as_ref().and_then(|p| p.cwd.clone());
-            let result = inner
-                .resume(&native, app_thread.as_deref(), cwd.as_deref(), &model, true)
+            self.resume_thread_inner(input, Some(restart_continuation_run_id))
+                .await
+        })
+    }
+
+    fn end_restart_load(&self, input: RestartLoadInput) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(native) = native_thread_id(&input.provider_thread) else {
+                return;
+            };
+            self.inner
+                .end_restart_load_inner(&native, input.run_id.as_str(), true)
                 .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => {
-                    let outs = inner.lock().mapper.release_goal_updates(&native);
-                    inner.deliver(outs).await;
-                    return Err(error);
-                }
+        })
+    }
+
+    fn retry_restart_load(&self, input: RetryRestartLoadInput) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let Some(native) = native_thread_id(&input.provider_thread) else {
+                return;
             };
-            let mut row = row;
-            row["providerSessionId"] = json!(inner.id);
-            row["providerInstanceId"] = json!(inner.instance_id);
-            row["status"] = json!("idle");
-            row["nativeThreadRef"] = json!({"driver": DRIVER, "nativeId": result["thread"]["id"].as_str().unwrap_or(&native), "strength": "strong"});
-            row["updatedAt"] = json!(codex_time(&result["thread"]["updatedAt"]));
-            let (outs, resumed) = {
-                let mut state = inner.lock();
-                state
-                    .mapper
-                    .remember_root_thread(&native, row.clone(), false);
-                let outs = state.mapper.release_goal_updates(&native);
-                (
-                    outs,
-                    state.mapper.root_thread(&native).cloned().unwrap_or(row),
-                )
-            };
-            inner.deliver(outs).await;
-            from_json(resumed).map_err(|e| failed("resume_thread", e.to_string()))
+            let mut state = self.inner.lock();
+            if let Some(load) = state.restart_loads.get_mut(&native)
+                && load.run_id == input.run_id.as_str()
+                && !load.ended
+            {
+                load.run_id = input.retry_run_id.as_str().to_owned();
+            }
         })
     }
 

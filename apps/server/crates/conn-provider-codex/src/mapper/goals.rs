@@ -67,6 +67,21 @@ pub fn describe(goal: &Value) -> String {
     )
 }
 
+/// `withRestartGoalContext`: the message for the turn that continues a goal after a restart.
+/// Codex records the stopped turns as interrupted on purpose, so an empty turn reads to the agent
+/// as a request to stop the goal.
+pub fn with_restart_goal_context(text: &str, goal: &Value) -> String {
+    let objective = goal["objective"].as_str().unwrap_or_default();
+    let context = format!(
+        "This thread's goal was not paused or changed, and it is still active. Do not call create_goal. For context, the goal is: {objective}"
+    );
+    if text.is_empty() {
+        context
+    } else {
+        format!("{text}\n\n{context}")
+    }
+}
+
 /// A completed goal turn whose run waits for Codex's next turn (`CodexGoalHold`).
 struct GoalHold {
     /// Tells this hold from a later one, for the grace timer ([`Out::GoalHeld`]).
@@ -130,6 +145,22 @@ impl<E: Env> Mapper<E> {
     /// The status of the thread's goal, if one is known.
     pub fn goal_status(&self, native: &str) -> Option<String> {
         self.goals.status(native).map(str::to_owned)
+    }
+
+    /// Whether a goal (or explicit absence of one) has been recorded for this native thread.
+    pub fn has_goal_known(&self, native: &str) -> bool {
+        self.goals.goals.contains_key(native)
+    }
+
+    /// The thread's active goal row, if its status is `active`.
+    pub fn active_goal(&self, native: &str) -> Option<Value> {
+        let goal = self.goals.goals.get(native)?;
+        (goal["status"].as_str() == Some("active")).then(|| goal.clone())
+    }
+
+    /// Whether a Stop or expiry pause is currently in flight for this native thread.
+    pub fn goal_stop_in_flight(&self, native: &str) -> bool {
+        self.goals.stops.contains_key(native)
     }
 
     /// Stores the goal Codex answered with (`goalsByNativeThread.set`), showing nothing yet.

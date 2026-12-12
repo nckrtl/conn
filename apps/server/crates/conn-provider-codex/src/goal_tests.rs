@@ -735,5 +735,156 @@ async fn does_not_reactivate_a_goal_blocked_while_its_first_turn_starts() {
     fixture.finish().await;
 }
 
+#[tokio::test]
+async fn restart_continuation_keeps_active_goal_running_and_waits_for_orphan_turn() {
+    let active = goal("active", 50);
+    let extra = format!(
+        r#"    *'"method":"thread/resume"'*)
+      emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"updatedAt\":1}}}}}}"
+      emit '{{"method":"thread/goal/updated","params":{{"threadId":"th1","goal":{active}}}}}'
+      emit '{{"method":"turn/started","params":{{"threadId":"th1","turn":{{"id":"orphan-1","status":"inProgress"}}}}}}' ;;
+    *'"method":"turn/interrupt"'*'"turnId":"orphan-1"'*)
+      emit "{{\"id\":$id,\"result\":{{}}}}"
+      sleep 0.05
+      emit '{{"method":"turn/completed","params":{{"threadId":"th1","turn":{{"id":"orphan-1","status":"interrupted"}}}}}}' ;;
+    *'"method":"turn/start"'*)
+      emit "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"cont-1\"}}}}}}"
+      emit '{{"method":"turn/started","params":{{"threadId":"th1","turn":{{"id":"cont-1"}}}}}}'
+      emit '{{"method":"turn/completed","params":{{"threadId":"th1","turn":{{"id":"cont-1","status":"completed"}}}}}}' ;;"#
+    );
+    let mut fixture = Fixture::open(
+        "goal-restart-continuation",
+        &script_with(&active, &[], &extra),
+        Duration::from_secs(1),
+    )
+    .await;
+    let resumed = fixture
+        .session
+        .resume_restart_thread(
+            conn_provider::ResumeThreadInput {
+                provider_thread: fixture.thread.clone(),
+                thread_id: Some("t1".into()),
+                model_selection: None,
+                runtime_policy: Some(policy()),
+            },
+            "r-cont-1".into(),
+        )
+        .await
+        .unwrap();
+    let mut input = turn(&resumed, 2, "");
+    input.run_id = "r-cont-1".into();
+    input.restart_continuation_of_run_id = Some("r-orig".into());
+    fixture.session.start_turn(input).await.unwrap();
+    let _ = fixture.until_terminal().await;
+    let requests = fixture.requests();
+    let all_frames: Vec<Value> = std::fs::read_to_string(fixture.dir.join("codex.stdin"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let resume_req = all_frames
+        .iter()
+        .find(|r| r["method"] == "thread/resume")
+        .expect("thread/resume sent");
+    assert_eq!(resume_req["params"]["sandbox"], "read-only");
+    let start_idx = requests
+        .iter()
+        .position(|r| r["method"] == "turn/start")
+        .expect("turn/start sent");
+    assert!(
+        !requests[..start_idx]
+            .iter()
+            .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "paused"),
+        "restart continuation must not pause the active goal before turn/start: {requests:?}"
+    );
+    assert!(
+        requests[..start_idx]
+            .iter()
+            .any(|r| r["method"] == "turn/interrupt" && r["params"]["turnId"] == "orphan-1"),
+        "expected orphan turn interrupt before turn/start: {requests:?}"
+    );
+    let start_req = &requests[start_idx];
+    let prompt_text = start_req["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        prompt_text.contains("This thread's goal was not paused or changed, and it is still active. Do not call create_goal. For context, the goal is: Ship the feature"),
+        "expected restart goal context in turn/start input, got: {prompt_text:?}"
+    );
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn end_restart_load_and_retry_restart_load_manage_goal_pause() {
+    let active = goal("active", 50);
+    let paused = goal("paused", 50);
+    let extra = format!(
+        r#"    *'"method":"thread/resume"'*)
+      emit "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th1\",\"updatedAt\":1}}}}}}"
+      emit '{{"method":"thread/goal/updated","params":{{"threadId":"th1","goal":{active}}}}}' ;;
+    *'"method":"thread/goal/set"'*'"status":"paused"'*)
+      emit "{{\"id\":$id,\"result\":{{\"goal\":$(printf '%s' '{paused}')}}}}" ;;"#
+    );
+    let fixture = Fixture::open(
+        "goal-end-and-retry-restart-load",
+        &script_with(&active, &[], &extra),
+        Duration::from_secs(1),
+    )
+    .await;
+    let resumed = fixture
+        .session
+        .resume_restart_thread(
+            conn_provider::ResumeThreadInput {
+                provider_thread: fixture.thread.clone(),
+                thread_id: Some("t1".into()),
+                model_selection: None,
+                runtime_policy: Some(policy()),
+            },
+            "r-cont-1".into(),
+        )
+        .await
+        .unwrap();
+    // Hand the load to the retry run.
+    fixture
+        .session
+        .retry_restart_load(conn_provider::RetryRestartLoadInput {
+            provider_thread: resumed.clone(),
+            run_id: "r-cont-1".into(),
+            retry_run_id: "r-cont-2".into(),
+        })
+        .await;
+    // Ending the old run leaves the retry's load alone.
+    fixture
+        .session
+        .end_restart_load(conn_provider::RestartLoadInput {
+            provider_thread: resumed.clone(),
+            run_id: "r-cont-1".into(),
+        })
+        .await;
+    assert!(
+        !fixture
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "paused"),
+        "ending old run must not pause goal after retry took over"
+    );
+    // Ending the retry run pauses the active goal.
+    fixture
+        .session
+        .end_restart_load(conn_provider::RestartLoadInput {
+            provider_thread: resumed,
+            run_id: "r-cont-2".into(),
+        })
+        .await;
+    assert!(
+        fixture
+            .requests()
+            .iter()
+            .any(|r| r["method"] == "thread/goal/set" && r["params"]["status"] == "paused"),
+        "ending active retry run must pause goal"
+    );
+    fixture.finish().await;
+}
+
 #[path = "session/protocol_tests.rs"]
 mod protocol_tests;

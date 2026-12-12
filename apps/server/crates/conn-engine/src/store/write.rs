@@ -160,6 +160,7 @@ impl Tx<'_> {
             node_id,
             command_id,
             provider_instance,
+            reposition_ordinal,
         } = draft;
         let projected = match event_type {
             "provider-thread.updated" => {
@@ -208,7 +209,7 @@ impl Tx<'_> {
                     // of the thread, an update keeps the position it already has.
                     // A held item's reserved position wins (`reserve_turn_item_position`).
                     let ordinal = match existing {
-                        Some((_, Some(ordinal))) => ordinal,
+                        Some((_, Some(ordinal))) if !reposition_ordinal => ordinal,
                         _ => match take_reserved_position(&self.tx, &thread_id, &id)? {
                             Some(ordinal) => ordinal,
                             None => {
@@ -721,6 +722,7 @@ pub(crate) struct Draft {
     pub node_id: Option<String>,
     pub command_id: Option<String>,
     pub provider_instance: Instance,
+    pub reposition_ordinal: bool,
 }
 
 /// The envelope's top-level `providerInstanceId`. T3 sets it on most events: on a run's events
@@ -746,7 +748,14 @@ impl Draft {
             node_id: None,
             command_id: None,
             provider_instance: Instance::FromRun,
+            reposition_ordinal: false,
         }
+    }
+
+    /// Reassigns an existing turn item's ordinal to the end of the thread (used for `atPromptStart`).
+    pub(crate) fn reposition_ordinal(mut self, reposition: bool) -> Self {
+        self.reposition_ordinal = reposition;
+        self
     }
 
     /// The envelope names this instance, as T3 does for this flow; `None` leaves it out.

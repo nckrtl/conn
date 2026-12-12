@@ -2377,6 +2377,107 @@ pub(crate) fn stderr_sign_in(line: &str) -> Option<String> {
     is_authorization_url(&url).then(|| format!("{AUTH_STDOUT_PREFIX}{url}"))
 }
 
+/// Action returned by [`PromptSteerBoundary::on_steer_queued`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteerQueuedAction {
+    FinalizePriorReply,
+    Defer,
+    None,
+}
+
+/// Action returned by [`PromptSteerBoundary`] on session updates, permission requests, and
+/// user-input requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SteerUpdateAction {
+    MarkReplyComplete,
+    ReleaseDeferred,
+    None,
+}
+
+/// Antigravity ends each model reply with `usage_update`. When a prompt-steer arrives while a
+/// reply is in flight, `agy acp` can finish that reply first and then handle the steer in a
+/// follow-up reply within the same turn (T3 #49057).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PromptSteerBoundary {
+    reply_open: bool,
+}
+
+impl PromptSteerBoundary {
+    pub(crate) fn on_steer_queued(
+        &self,
+        previous_prompt_settled: bool,
+        has_pending_steers: bool,
+        has_assistant_reply: bool,
+    ) -> SteerQueuedAction {
+        if !self.reply_open && !has_pending_steers && has_assistant_reply {
+            return SteerQueuedAction::FinalizePriorReply;
+        }
+        if self.reply_open || has_pending_steers || !previous_prompt_settled {
+            return SteerQueuedAction::Defer;
+        }
+        SteerQueuedAction::None
+    }
+
+    pub(crate) fn on_session_update(
+        &mut self,
+        kind: &str,
+        ingests_output: bool,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+        is_known_tool_call: bool,
+    ) -> SteerUpdateAction {
+        if kind == "usage_update" {
+            self.reply_open = false;
+            return if has_pending_steers {
+                SteerUpdateAction::MarkReplyComplete
+            } else {
+                SteerUpdateAction::None
+            };
+        }
+        if !ingests_output
+            || (matches!(kind, "tool_call" | "tool_call_update") && is_known_tool_call)
+        {
+            return SteerUpdateAction::None;
+        }
+        self.reply_open = true;
+        if has_completed_pre_steer_reply && has_pending_steers {
+            SteerUpdateAction::ReleaseDeferred
+        } else {
+            SteerUpdateAction::None
+        }
+    }
+
+    pub(crate) fn on_permission_request(
+        &mut self,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+        is_known_tool_call: bool,
+    ) -> SteerUpdateAction {
+        if is_known_tool_call {
+            return SteerUpdateAction::None;
+        }
+        self.reply_open = true;
+        if has_completed_pre_steer_reply && has_pending_steers {
+            SteerUpdateAction::ReleaseDeferred
+        } else {
+            SteerUpdateAction::None
+        }
+    }
+
+    pub(crate) fn on_user_input_request(
+        &mut self,
+        has_pending_steers: bool,
+        has_completed_pre_steer_reply: bool,
+    ) -> SteerUpdateAction {
+        self.reply_open = true;
+        if has_completed_pre_steer_reply && has_pending_steers {
+            SteerUpdateAction::ReleaseDeferred
+        } else {
+            SteerUpdateAction::None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3458,6 +3458,7 @@ fn steer_event(turn: &Turn, message_id: &str, status: SteerStatus) -> Out {
         run_id: turn.run_id.as_str().into(),
         message_id: message_id.into(),
         status,
+        at_prompt_start: None,
     })
 }
 

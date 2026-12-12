@@ -9827,6 +9827,8 @@ pub struct ProviderAdapterV2EventSteerUpdated {
     pub run_id: String,
     pub message_id: String,
     pub status: ProviderAdapterV2EventSteerUpdatedStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_prompt_start: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

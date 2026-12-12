@@ -2421,3 +2421,206 @@ async fn drop_waits_for_steer_fallback_after_final_ownership_check() {
         "the fallback cannot change the projection after close_for_drop returned"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn promote_to_steer_while_target_is_preparing_sets_steer_when_ready_and_promotes_first() {
+    let db = TempDb::new("promote-preparing-steer-when-ready");
+    let (engine, _provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+
+    // All commands land before the turn's start effect runs, so `run:t1:1` is still `starting`.
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "queued one",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c4",
+            "queued two",
+            json!({"type": "queue_after_active"}),
+            None,
+        ),
+    )
+    .await;
+
+    // Promote the second queued run (`run:t1:3`) to steer while target `run:t1:1` has no running providerTurn.
+    dispatch(
+        &engine,
+        json!({
+            "type": "queued-message.promote-to-steer",
+            "commandId": "promote-preparing",
+            "threadId": "t1",
+            "queuedRunId": "run:t1:3",
+            "targetRunId": "run:t1:1",
+        }),
+    )
+    .await;
+
+    let p = projection(&engine, "t1").await;
+    let promoted = p["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "run:t1:3")
+        .expect("promoted run must remain queued with steerWhenReadyRunId");
+    assert_eq!(promoted["status"], "queued");
+    assert_eq!(promoted["steerWhenReadyRunId"], "run:t1:1");
+    assert_eq!(promoted["queuePosition"], 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_updated_with_at_prompt_start_repositions_steer_after_in_flight_answer() {
+    let db = TempDb::new("steer-updated-at-prompt-start");
+    let (engine, _provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    // Seed a running turn with a steered user message (status pending) and an in-flight
+    // assistant message that has a higher ordinal than the steer.
+    engine
+        .inner()
+        .write(|tx| {
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "turn-item.updated",
+                    json!({
+                        "id": "turn-item:m-steer",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:root",
+                        "providerThreadId": "pt-1",
+                        "providerTurnId": "turn-1",
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 2,
+                        "status": "pending",
+                        "title": null,
+                        "startedAt": "2026-11-20T00:00:00.000Z",
+                        "completedAt": null,
+                        "updatedAt": "2026-11-20T00:00:00.000Z",
+                        "type": "user_message",
+                        "messageId": "m-steer",
+                        "inputIntent": "steer",
+                        "text": "follow up",
+                        "attachments": [],
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "turn-item.updated",
+                    json!({
+                        "id": "turn-item:a1",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:a1",
+                        "providerThreadId": "pt-1",
+                        "providerTurnId": "turn-1",
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 3,
+                        "status": "completed",
+                        "title": null,
+                        "startedAt": "2026-11-20T00:00:01.000Z",
+                        "completedAt": "2026-11-20T00:00:02.000Z",
+                        "updatedAt": "2026-11-20T00:00:02.000Z",
+                        "type": "assistant_message",
+                        "messageId": "a1",
+                        "text": "First answer",
+                        "streaming": false,
+                        "phase": "final_answer",
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Reposition the steer item via `steer.updated` (`completed`, `atPromptStart: true`).
+    engine
+        .inner()
+        .steer_updated_for_test("t1", "m-steer".into(), "completed", true)
+        .await;
+
+    let p = projection(&engine, "t1").await;
+    let items = p["turnItems"].as_array().unwrap();
+    let first_ord = items.iter().find(|i| i["id"] == "turn-item:a1").unwrap()["ordinal"]
+        .as_i64()
+        .unwrap();
+    let steer_item = items
+        .iter()
+        .find(|i| i["id"] == "turn-item:m-steer")
+        .unwrap();
+    let steer_ord = steer_item["ordinal"].as_i64().unwrap();
+    assert_eq!(steer_item["status"], "completed");
+    assert!(
+        first_ord < steer_ord,
+        "expected first answer ordinal ({first_ord}) < repositioned steer ordinal ({steer_ord})"
+    );
+}
+
+/// A steer the provider took (`steer_turn` returned `Ok`) and declined later through
+/// `steer.declined` is queued after the active run and delivered once on the next turn.
+#[tokio::test(flavor = "current_thread")]
+async fn late_declined_steer_is_queued_and_delivered_on_the_next_turn() {
+    let db = TempDb::new("steer-late-declined");
+    let (engine, _) = open_with(
+        &db,
+        FakeProvider::new("claudeAgent").declining_steers_late(),
+    );
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    dispatch(
+        &engine,
+        message_with(
+            "t1",
+            "c3",
+            "refused steer",
+            json!({"type": "steer_active", "targetRunId": "run:t1:1"}),
+            None,
+        ),
+    )
+    .await;
+    let requeued = wait_for_requeued_run(&mut thread, "message:c3", &[]).await;
+    assert_eq!(requeued, "run:t1:2");
+    let p = projection(&engine, "t1").await;
+    let run = run_for(&p, "message:c3");
+    assert_eq!(run["status"], "queued");
+    assert_eq!(run["steerFollowUpOfRunId"], "run:t1:1");
+
+    dispatch(
+        &engine,
+        json!({"type": "run.interrupt", "commandId": "stop", "threadId": "t1", "runId": "run:t1:1"}),
+    )
+    .await;
+    for _ in 0..2 {
+        until_run_ends(&mut thread).await;
+    }
+    let p = projection(&engine, "t1").await;
+    let echoes: Vec<_> = item_texts(&p)
+        .into_iter()
+        .filter(|t| t == "assistant_message echo: refused steer")
+        .collect();
+    assert_eq!(echoes, ["assistant_message echo: refused steer"]);
+    assert_eq!(run_for(&p, "message:c3")["status"], "completed");
+}

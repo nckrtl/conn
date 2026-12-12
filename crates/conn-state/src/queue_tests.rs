@@ -124,6 +124,13 @@ fn an_unknown_run_kind_still_decodes_as_a_message_row() {
     let mut state = mixed_queue();
     let mut future = run("run-x", 6, "queued", Some(5));
     future["kind"] = json!("something-new");
+    // The thread cache serializes runs again: the unknown kind goes back out unchanged.
+    let decoded: conn_contract::OrchestrationV2Run =
+        from_json(future.clone()).expect("an unknown run kind decodes");
+    assert_eq!(
+        conn_contract::to_json(&decoded)["kind"],
+        json!("something-new")
+    );
     let event: conn_contract::OrchestrationV2ThreadStreamItem = from_json(json!({
         "kind": "event",
         "sequence": 2,

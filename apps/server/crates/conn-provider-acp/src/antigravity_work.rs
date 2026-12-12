@@ -2,13 +2,23 @@
 //! thread's slot, `antigravity_slot`). The `profile` parameters name that folder.
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const STEP_BYTES: i64 = 1024 * 1024;
 const SCAN_BYTES: i64 = 8 * STEP_BYTES;
 const MAX_ROWS: i64 = 200;
+const MAX_MESSAGE_FILES: usize = 8_192;
+const MAX_INBOX_DIRECTORY_FILES: usize = 16_384;
+const MAX_DETACHED_CHILDREN: usize = 1_024;
 const BATCH: &str = "Antigravity subagent batch";
+// agy writes one of these to the parent when a server restart or the user's Stop ends every
+// subagent and background task. It leaves the stopped children's records ALIVE.
+const STOP_NOTICE_REASONS: [&str; 2] = [
+    "stopped due to server restart",
+    "stopped due to user force cancellation",
+];
 
 fn native_id(id: &str) -> bool {
     !id.is_empty()
@@ -247,14 +257,55 @@ fn managed_dir(root: &Path, parts: &[&str]) -> Option<PathBuf> {
     (path.canonicalize().ok()? == path).then_some(path)
 }
 
+/// Reads one direct file inside an already-verified managed directory without following symlinks.
+fn read_managed_child_bytes(
+    dir: &Path,
+    name: &str,
+    max_bytes: u64,
+    budget: Option<&mut u64>,
+) -> Option<Vec<u8>> {
+    if Path::new(name).components().count() != 1
+        || !matches!(
+            Path::new(name).components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return None;
+    }
+    let path = dir.join(name);
+    let stat = path.symlink_metadata().ok()?;
+    if stat.is_symlink() || !stat.is_file() || stat.len() > max_bytes {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.is_file() || opened.len() > max_bytes {
+        return None;
+    }
+    if let Some(budget) = budget {
+        *budget = budget.checked_sub(opened.len())?;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_managed_child_json(dir: &Path, name: &str, budget: Option<&mut u64>) -> Option<Value> {
+    let bytes = read_managed_child_bytes(dir, name, STEP_BYTES as u64, budget)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
     let parent = ["brain", session, ".system_generated", "subagents"];
-    let dir = managed_dir(profile, &parent)?;
+    let parent_dir = managed_dir(profile, &parent)?;
     let mut found = Vec::new();
     let mut is_swarm = true;
     let mut children = 0usize;
-    let mut total_bytes = 0;
-    for entry in dir.read_dir().ok()? {
+    let mut budget = SCAN_BYTES as u64;
+    for entry in parent_dir.read_dir().ok()? {
         let entry = entry.ok()?;
         let name = entry.file_name();
         let name = name.to_str()?;
@@ -262,15 +313,15 @@ fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
             continue;
         };
         children += 1;
-        if children > 64 {
+        if children > MAX_DETACHED_CHILDREN {
             return None;
         }
-        let inbox = ["brain", child, ".system_generated", "messages"];
-        let Some(dir) = managed_dir(profile, &inbox) else {
+        let inbox_parts = ["brain", child, ".system_generated", "messages"];
+        let Some(inbox_dir) = managed_dir(profile, &inbox_parts) else {
             continue;
         };
         let mut count = 0;
-        for message in dir.read_dir().ok()? {
+        for message in inbox_dir.read_dir().ok()? {
             let message = message.ok()?;
             let file = message.file_name();
             let file = file.to_str()?;
@@ -278,15 +329,10 @@ fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
                 continue;
             }
             count += 1;
-            if count > 256 {
+            if count > MAX_MESSAGE_FILES {
                 return None;
             }
-            let path = managed_file(profile, &[inbox.as_slice(), &[file]].concat())?;
-            total_bytes += path.metadata().ok()?.len();
-            if total_bytes > SCAN_BYTES as u64 {
-                return None;
-            }
-            let message = read_json(&path)?;
+            let message = read_managed_child_json(&inbox_dir, file, Some(&mut budget))?;
             let meta = &message["sourceMetadata"]["tool"];
             let call = &meta["toolCall"];
             if message["sender"] != session
@@ -298,10 +344,7 @@ fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
             {
                 continue;
             }
-            let desc = read_json(&managed_file(
-                profile,
-                &[parent.as_slice(), &[name]].concat(),
-            )?)?;
+            let desc = read_managed_child_json(&parent_dir, name, None)?;
             if desc["conversationId"].as_str().is_some_and(|s| s != child) {
                 return None;
             }
@@ -338,12 +381,43 @@ fn detached(profile: &Path, session: &str, task: &str) -> Option<Vec<Child>> {
     Some(found)
 }
 
+/// `agy` names the model a session ran only on its `PLANNER_RESPONSE` transcript steps.
+fn latest_planner_model(data: &[u8]) -> Option<String> {
+    for line in data.split(|b| *b == b'\n').rev() {
+        let Ok(step) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if step["type"] == "PLANNER_RESPONSE"
+            && let Some(model) = step["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        {
+            return Some(model.to_owned());
+        }
+    }
+    None
+}
+
 fn project(profile: &Path, children: Vec<Child>) -> Vec<Value> {
     let cap = (512 * 1024 / children.len()).min(256 * 1024);
-    children.into_iter().map(|child|{
-        let (steps,truncated)=transcript(profile,&child,cap).map_or((None,false),|(steps,truncated)|(Some(steps),truncated));
-        json!({"conversationId":child.id,"role":child.role,"prompt":child.prompt,"steps":steps,"truncated":truncated})
-    }).collect()
+    children
+        .into_iter()
+        .map(|child| {
+            let (steps, truncated, model) = transcript(profile, &child, cap)
+                .map_or((None, false, None), |(steps, truncated, model)| {
+                    (Some(steps), truncated, model)
+                });
+            json!({
+                "conversationId": child.id,
+                "role": child.role,
+                "prompt": child.prompt,
+                "steps": steps,
+                "truncated": truncated,
+                "model": model,
+            })
+        })
+        .collect()
 }
 
 fn query(
@@ -430,7 +504,11 @@ fn query(
     Some(project(profile, children))
 }
 
-fn transcript(profile: &Path, child: &Child, cap: usize) -> Option<(Vec<Value>, bool)> {
+fn transcript(
+    profile: &Path,
+    child: &Child,
+    cap: usize,
+) -> Option<(Vec<Value>, bool, Option<String>)> {
     let path = managed_file(
         profile,
         &[
@@ -510,7 +588,34 @@ fn transcript(profile: &Path, child: &Child, cap: usize) -> Option<(Vec<Value>, 
             .collect();
         steps.push(json!({"index":index,"type":kind,"status":step["status"],"text":step["content"].as_str().or_else(||step["error"].as_str()).map(|s|bounded(s,4000)),"toolCalls":tools}));
     }
-    Some((steps, start > 0))
+    Some((steps, start > 0, latest_planner_model(data)))
+}
+
+/// Returns the model reported by each running detached subagent's `PLANNER_RESPONSE` transcript
+/// steps, naming a model for a multi-child batch only when all reporting children agree.
+pub(crate) fn child_models(profile: &Path, root: &str, ids: &[String]) -> HashMap<String, String> {
+    let mut result = HashMap::new();
+    if !native_id(root) || ids.is_empty() {
+        return result;
+    }
+    for task_id in ids {
+        let Some(children) = detached(profile, root, task_id) else {
+            continue;
+        };
+        let cap = (512 * 1024 / children.len()).min(256 * 1024);
+        let mut models = HashSet::new();
+        for child in &children {
+            if let Some((_, _, Some(model))) = transcript(profile, child, cap) {
+                models.insert(model);
+            }
+        }
+        if models.len() == 1
+            && let Some(model) = models.into_iter().next()
+        {
+            result.insert(task_id.clone(), model);
+        }
+    }
+    result
 }
 
 pub(crate) fn children(
@@ -523,48 +628,257 @@ pub(crate) fn children(
     query(profile, session, task, launch, siblings).unwrap_or_default()
 }
 
-fn inbox(root: &Path, session: &str, budget: &mut u64) -> Option<Vec<Value>> {
+fn for_each_inbox_message(
+    root: &Path,
+    session: &str,
+    budget: &mut u64,
+    mut on_message: impl FnMut(Value),
+) -> Option<()> {
     let parts = ["brain", session, ".system_generated", "messages"];
     let Some(dir) = managed_dir(root, &parts) else {
-        return Some(Vec::new());
+        return Some(());
     };
-    let mut messages = Vec::new();
+    let mut count = 0usize;
     for entry in dir.read_dir().ok()? {
         let name = entry.ok()?.file_name();
         let file = name.to_str()?;
         if file == "read.json" || !file.ends_with(".json") {
             continue;
         }
-        if messages.len() == 256 {
+        count += 1;
+        if count > MAX_MESSAGE_FILES {
             return None;
         }
-        let path = managed_file(root, &[parts.as_slice(), &[file]].concat())?;
-        *budget = budget.checked_sub(path.metadata().ok()?.len())?;
-        messages.push(read_json(&path)?);
+        on_message(read_managed_child_json(&dir, file, Some(budget))?);
     }
+    Some(())
+}
+
+fn inbox(root: &Path, session: &str, budget: &mut u64) -> Option<Vec<Value>> {
+    let mut messages = Vec::new();
+    for_each_inbox_message(root, session, budget, |msg| messages.push(msg))?;
     Some(messages)
 }
 
+fn message_time_ms(message: &Value, missing: i64) -> i64 {
+    message["timestamp"]
+        .as_str()
+        .and_then(conn_support::time::millis_from_iso)
+        .unwrap_or(missing)
+}
+
+/// A child's idle report quotes its last response, so only a notice that names no child counts.
+fn is_stop_notice(message: &Value) -> bool {
+    message["sender"] == "system"
+        && message["sourceMetadata"]["conversationId"].is_null()
+        && message["content"].as_str().is_some_and(|content| {
+            content.starts_with("[Notice]")
+                && STOP_NOTICE_REASONS
+                    .iter()
+                    .any(|reason| content.contains(reason))
+        })
+}
+
+struct ParentInbox {
+    reported: HashMap<String, i64>,
+    stopped_at: Option<i64>,
+}
+
+/// Latest report per child in the parent's inbox (an undated report counts as the latest), and
+/// when `agy` last told the parent that it stopped all of its subagents.
+fn read_parent_inbox(root: &Path, session: &str, budget: &mut u64) -> Option<ParentInbox> {
+    let mut reported: HashMap<String, i64> = HashMap::new();
+    let mut stopped_at: Option<i64> = None;
+    for_each_inbox_message(root, session, budget, |m| {
+        // A child that ends its turn without send_message is reported by the runtime's
+        // "has gone idle" notice, which names the child only in its metadata.
+        let child_id = if m["sender"] == "system" {
+            m["sourceMetadata"]["conversationId"].as_str()
+        } else {
+            m["sender"].as_str()
+        };
+        if let Some(child_id) = child_id {
+            let time = message_time_ms(&m, i64::MAX);
+            reported
+                .entry(child_id.to_owned())
+                .and_modify(|prev| *prev = (*prev).max(time))
+                .or_insert(time);
+        }
+        if is_stop_notice(&m)
+            && let Some(notice_at) = m["timestamp"]
+                .as_str()
+                .and_then(conn_support::time::millis_from_iso)
+        {
+            stopped_at = Some(stopped_at.map_or(notice_at, |prev| prev.max(notice_at)));
+        }
+    })?;
+    Some(ParentInbox {
+        reported,
+        stopped_at,
+    })
+}
+
+/// A reported child is at work again once the parent writes to it (e.g. `send_message`) after its report.
+fn instructed_since_report(
+    reported: &HashMap<String, i64>,
+    child_id: &str,
+    child_inbox: &[Value],
+    root: &str,
+) -> bool {
+    let Some(&last_report) = reported.get(child_id) else {
+        return true;
+    };
+    child_inbox
+        .iter()
+        .any(|msg| msg["sender"] == root && message_time_ms(msg, i64::MIN) > last_report)
+}
+
+fn read_last_transcript_line(profile: &Path, session: &str) -> Option<Value> {
+    let path = managed_file(
+        profile,
+        &[
+            "brain",
+            session,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        ],
+    )?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    for cap in [65536u64, STEP_BYTES as u64] {
+        let start = len.saturating_sub(cap);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        (&mut file).take(cap).read_to_end(&mut bytes).ok()?;
+        while matches!(bytes.last(), Some(b'\r' | b'\n')) {
+            bytes.pop();
+        }
+        let newline = bytes.iter().rposition(|b| *b == b'\n');
+        if start > 0 && newline.is_none() {
+            continue;
+        }
+        return serde_json::from_slice(&bytes[newline.map_or(0, |i| i + 1)..]).ok();
+    }
+    None
+}
+
+/// Whether a high-priority message waits unread; `None` when the inbox cannot be read in full.
+fn read_unread_waking_inbox_message(profile: &Path, session: &str) -> Option<bool> {
+    let parts = ["brain", session, ".system_generated", "messages"];
+    let Some(dir) = managed_dir(profile, &parts) else {
+        return Some(false);
+    };
+    let mut entries = Vec::new();
+    let mut has_read_json = false;
+    for item in dir.read_dir().ok()? {
+        let item = item.ok()?;
+        let name = item.file_name();
+        let name = name.to_str()?.to_owned();
+        if name == "read.json" {
+            has_read_json = true;
+            continue;
+        }
+        if name.ends_with(".json") {
+            entries.push(name);
+            if entries.len() > MAX_INBOX_DIRECTORY_FILES {
+                return None;
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Some(false);
+    }
+    let receipts = if has_read_json {
+        read_managed_child_json(&dir, "read.json", None)?
+    } else {
+        json!({})
+    };
+    if !receipts.as_object()?.values().all(Value::is_boolean) {
+        return None;
+    }
+    let unread_names: Vec<String> = entries
+        .into_iter()
+        .filter(|name| {
+            name.strip_suffix(".json")
+                .is_none_or(|id| receipts[id] != true)
+        })
+        .collect();
+    if unread_names.is_empty() {
+        return Some(false);
+    }
+    if unread_names.len() > MAX_MESSAGE_FILES {
+        return None;
+    }
+    let mut budget = SCAN_BYTES as u64;
+    let mut unreadable = false;
+    for name in &unread_names {
+        let Some(msg) = read_managed_child_json(&dir, name, Some(&mut budget)) else {
+            unreadable = true;
+            continue;
+        };
+        if msg["id"].as_str().is_some_and(|id| receipts[id] == true) {
+            continue;
+        }
+        if msg["priority"] == "MESSAGE_PRIORITY_HIGH" {
+            return Some(true);
+        }
+    }
+    if unreadable { None } else { Some(false) }
+}
+
+/// `agy` keeps a stopped child ALIVE and resumes it only on a waking message, whatever its last
+/// step. So a child is stopped when its newest step predates the stop notice and nothing woke it
+/// since. `created_at` has whole seconds: a step in the notice's second, or an unreadable record,
+/// stays at work.
+fn stopped_by_notice(
+    profile: &Path,
+    child_id: &str,
+    child_inbox: &[Value],
+    stopped_at: Option<i64>,
+) -> bool {
+    let Some(stopped_at) = stopped_at else {
+        return false;
+    };
+    let stopped_second = stopped_at.div_euclid(1000) * 1000;
+    // A low-priority notice (e.g. its killed task's report) arrives after the stop without waking it.
+    let woken_since = child_inbox.iter().any(|message| {
+        message["priority"] != "MESSAGE_PRIORITY_LOW"
+            && message_time_ms(message, i64::MAX) >= stopped_second
+    });
+    if woken_since {
+        return false;
+    }
+    let Some(last_step) = read_last_transcript_line(profile, child_id) else {
+        return false;
+    };
+    let Some(step_at) = last_step["created_at"]
+        .as_str()
+        .and_then(conn_support::time::millis_from_iso)
+    else {
+        return false;
+    };
+    if step_at >= stopped_second {
+        return false;
+    }
+    if read_unread_waking_inbox_message(profile, child_id) != Some(false) {
+        return false;
+    }
+    // A wake dequeued between the two reads leaves no unread message but appends a step.
+    let Some(step_after_inbox) = read_last_transcript_line(profile, child_id) else {
+        return false;
+    };
+    step_after_inbox["step_index"] == last_step["step_index"]
+        && step_after_inbox["type"] == last_step["type"]
+        && step_after_inbox["status"] == last_step["status"]
+}
+
 pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec<String> {
-    use std::collections::HashSet;
     let inspect = || {
         if !native_id(root) || ids.is_empty() {
             return None;
         }
         let mut budget = SCAN_BYTES as u64;
-        let reported: HashSet<String> = inbox(profile, root, &mut budget)?
-            .into_iter()
-            .filter_map(|m| {
-                // A child that ends its turn without send_message is reported by the runtime's
-                // "has gone idle" notice, which names the child only in its metadata.
-                let id = if m["sender"] == "system" {
-                    m["sourceMetadata"]["conversationId"].as_str()
-                } else {
-                    m["sender"].as_str()
-                };
-                id.map(str::to_owned)
-            })
-            .collect();
         let parts = ["brain", root, ".system_generated", "subagents"];
         let dir = managed_dir(profile, &parts)?;
         let swarm = managed_file(
@@ -573,8 +887,9 @@ pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec
         )
         .and_then(|p| read_json(&p))
         .unwrap_or(Value::Null);
+        let mut parent_inbox: Option<Option<ParentInbox>> = None;
         let mut matches = HashSet::new();
-        let mut count = 0;
+        let mut count = 0usize;
         for entry in dir.read_dir().ok()? {
             let entry = entry.ok()?;
             let file = entry.file_name();
@@ -583,34 +898,65 @@ pub(crate) fn active_children(profile: &Path, root: &str, ids: &[String]) -> Vec
                 continue;
             };
             count += 1;
-            if count > 64 {
+            if count > MAX_DETACHED_CHILDREN {
                 return None;
             }
-            if reported.contains(child) {
-                continue;
-            }
-            let desc = read_json(&managed_file(
-                profile,
-                &[parts.as_slice(), &[file]].concat(),
-            )?)?;
+            let desc = read_managed_child_json(&dir, file, None)?;
             if desc["state"] == "SUBAGENT_STATE_KILLED" {
                 continue;
             }
-            if swarm["members"].as_object().is_some_and(|m| {
-                m.values().any(|s| {
-                    s["conversation_id"] == child
-                        && (s["desired_state"] == "KILLED"
-                            || s["phase"] == "KILLED"
-                            || s["phase"] == "PARKED")
-                })
-            }) {
+            let swarm_member = swarm["members"]
+                .as_object()
+                .and_then(|m| m.values().find(|s| s["conversation_id"] == child));
+            if let Some(member) = swarm_member
+                && (member["desired_state"] == "KILLED"
+                    || member["phase"] == "KILLED"
+                    || member["phase"] == "PARKED"
+                    || member["phase"] == "STOPPED")
+            {
                 continue;
+            }
+            let mut child_messages: Option<Vec<Value>> = None;
+            // Swarm workers report board notices into the coordinator inbox while still active;
+            // live roster state in members.json takes precedence over historical inbox entries.
+            if swarm_member.is_none() {
+                let parent = parent_inbox
+                    .get_or_insert_with(|| read_parent_inbox(profile, root, &mut budget));
+                let Some(parent) = parent.as_ref() else {
+                    continue;
+                };
+                if parent.reported.contains_key(child) {
+                    let Some(msgs) = inbox(profile, child, &mut budget) else {
+                        continue;
+                    };
+                    if !instructed_since_report(&parent.reported, child, &msgs, root) {
+                        continue;
+                    }
+                    child_messages = Some(msgs);
+                }
+                if parent.stopped_at.is_some() {
+                    if child_messages.is_none() {
+                        child_messages = inbox(profile, child, &mut budget);
+                    }
+                    if let Some(msgs) = child_messages.as_deref()
+                        && stopped_by_notice(profile, child, msgs, parent.stopped_at)
+                    {
+                        continue;
+                    }
+                }
             }
             let direct = format!("swarm:{child}");
             if ids.contains(&direct) {
                 matches.insert(direct);
             }
-            for msg in inbox(profile, child, &mut budget)? {
+            let msgs = match child_messages {
+                Some(msgs) => msgs,
+                None => match inbox(profile, child, &mut budget) {
+                    Some(msgs) => msgs,
+                    None => continue,
+                },
+            };
+            for msg in msgs {
                 let meta = &msg["sourceMetadata"]["tool"];
                 let call = &meta["toolCall"];
                 if msg["sender"] == root
@@ -634,92 +980,18 @@ pub(crate) fn pending_reply(profile: &Path, session: &str) -> bool {
     if !native_id(session) {
         return false;
     }
-    let parts = ["brain", session, ".system_generated", "messages"];
-    let unread = || -> Option<bool> {
-        let dir = managed_dir(profile, &parts)?;
-        let receipts = match dir.join("read.json").symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
-            Ok(_) => read_json(&managed_file(
-                profile,
-                &[parts.as_slice(), &["read.json"]].concat(),
-            )?)?,
-            Err(_) => return None,
-        };
-        if !receipts.as_object()?.values().all(Value::is_boolean) {
-            return None;
-        }
-        let mut count = 0;
-        let mut budget = SCAN_BYTES as u64;
-        let mut waking = false;
-        for item in dir.read_dir().ok()? {
-            let item = item.ok()?;
-            let name = item.file_name();
-            let name = name.to_str()?;
-            let Some(id) = name.strip_suffix(".json").filter(|id| *id != "read") else {
-                continue;
-            };
-            count += 1;
-            if count > 256 {
-                return None;
-            }
-            if receipts[id] == true {
-                continue;
-            }
-            let path = managed_file(profile, &[parts.as_slice(), &[name]].concat())?;
-            budget = budget.checked_sub(path.metadata().ok()?.len())?;
-            let Some(msg) = read_json(&path) else {
-                continue;
-            };
-            if msg["priority"] == "MESSAGE_PRIORITY_HIGH"
-                && msg["id"].as_str().is_none_or(|id| receipts[id] != true)
-            {
-                waking = true;
-            }
-        }
-        Some(waking)
-    };
-    if unread() == Some(true) {
+    if read_unread_waking_inbox_message(profile, session) == Some(true) {
         return true;
     }
-    let pending = || -> Option<bool> {
-        let path = managed_file(
-            profile,
-            &[
-                "brain",
-                session,
-                ".system_generated",
-                "logs",
-                "transcript.jsonl",
-            ],
-        )?;
-        let mut file = std::fs::File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        for cap in [65536u64, STEP_BYTES as u64] {
-            let start = len.saturating_sub(cap);
-            file.seek(SeekFrom::Start(start)).ok()?;
-            let mut bytes = Vec::new();
-            (&mut file).take(cap).read_to_end(&mut bytes).ok()?;
-            while matches!(bytes.last(), Some(b'\r' | b'\n')) {
-                bytes.pop();
-            }
-            let newline = bytes.iter().rposition(|b| *b == b'\n');
-            if start > 0 && newline.is_none() {
-                continue;
-            }
-            let step: Value =
-                serde_json::from_slice(&bytes[newline.map_or(0, |i| i + 1)..]).ok()?;
-            if step["type"] != "SYSTEM_MESSAGE" {
-                return Some(false);
-            }
-            let text = step["content"].as_str().unwrap_or_default();
-            return Some(
-                text.contains("priority=MESSAGE_PRIORITY_HIGH")
-                    || !text.contains("priority=MESSAGE_PRIORITY_LOW"),
-            );
-        }
-        None
+    let Some(step) = read_last_transcript_line(profile, session) else {
+        return false;
     };
-    pending() == Some(true)
+    if step["type"] != "SYSTEM_MESSAGE" {
+        return false;
+    }
+    let text = step["content"].as_str().unwrap_or_default();
+    text.contains("priority=MESSAGE_PRIORITY_HIGH")
+        || !text.contains("priority=MESSAGE_PRIORITY_LOW")
 }
 
 /// The model named on the latest `PLANNER_RESPONSE` since the last user prompt in the tail of
@@ -926,6 +1198,352 @@ mod tests {
         assert_eq!(
             active_children(&dir, root, &["call_idle".into(), "call_busy".into()]),
             vec!["call_busy".to_owned()]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tracks_detached_children_and_wakes_past_256_messages_and_64_killed_records() {
+        let dir = test_folder();
+        let root = "root-long";
+        let alive = "child-alive";
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/subagents/{alive}.json"),
+            &format!(
+                r#"{{"conversationId":"{alive}","subagentDescriptor":{{"typeName":"research","role":"Researcher"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{alive}/.system_generated/messages/launch.json"),
+            &format!(
+                r#"{{"sender":"{root}","timestamp":"2026-12-08T16:35:29.000Z","content":"Audit","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_alive","name":"invoke_subagent","argumentsJson":"{{\"Role\":\"Researcher\",\"Prompt\":\"Audit\"}}"}}}}}}}}"#
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{alive}/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Audit complete.\"}\n",
+        );
+
+        // 65 killed subagent records exceed the legacy 64-record ceiling.
+        for index in 0..65 {
+            let killed = format!("killed-{index:04}");
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/subagents/{killed}.json"),
+                &format!(
+                    r#"{{"conversationId":"{killed}","subagentDescriptor":{{"typeName":"research","role":"Old {index}"}},"state":"SUBAGENT_STATE_KILLED"}}"#
+                ),
+            );
+        }
+
+        // 260 read root inbox messages exceed the legacy 256-message ceiling.
+        let mut receipts = serde_json::Map::new();
+        for index in 0..260 {
+            let id = format!("msg-{index}");
+            receipts.insert(id.clone(), json!(true));
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/messages/{id}.json"),
+                &format!(
+                    r#"{{"id":"{id}","sender":"{root}/task-{index}","priority":"MESSAGE_PRIORITY_LOW","timestamp":"2026-12-08T16:00:00.000Z"}}"#
+                ),
+            );
+        }
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/messages/read.json"),
+            &Value::Object(receipts.clone()).to_string(),
+        );
+
+        assert_eq!(
+            active_children(&dir, root, &["call_alive".into()]),
+            vec!["call_alive".to_owned()]
+        );
+        let projected = children(&dir, root, "call_alive", &Value::Null, &[]);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0]["steps"][0]["text"], "Audit complete.");
+
+        // An unread high-priority wake past 260 read messages still holds the turn open.
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/messages/wake-high.json"),
+            &format!(
+                r#"{{"id":"wake-high","sender":"{root}/task-wake","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-08T16:36:00.000Z"}}"#
+            ),
+        );
+        assert!(pending_reply(&dir, root));
+
+        // Once the child reports and the wake is marked read, neither remains active.
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/messages/child-report.json"),
+            &format!(
+                r#"{{"id":"child-report","sender":"{alive}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-08T16:39:44.000Z","content":"Final report"}}"#
+            ),
+        );
+        receipts.insert("wake-high".into(), json!(true));
+        receipts.insert("child-report".into(), json!(true));
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/messages/read.json"),
+            &Value::Object(receipts).to_string(),
+        );
+
+        assert!(active_children(&dir, root, &["call_alive".into()]).is_empty());
+        assert!(!pending_reply(&dir, root));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revived_child_messaged_by_parent_after_report_is_active_again() {
+        let dir = test_folder();
+        let root = "root-revived";
+        let revived = "child-revived";
+        let done = "child-done";
+        for (child, call_id) in [(revived, "call_revived"), (done, "call_done")] {
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/subagents/{child}.json"),
+                &format!(
+                    r#"{{"conversationId":"{child}","subagentDescriptor":{{"typeName":"self","role":"worker"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+                ),
+            );
+            write(
+                &dir,
+                &format!("brain/{child}/.system_generated/messages/launch.json"),
+                &format!(
+                    r#"{{"sender":"{root}","timestamp":"2026-12-04T16:17:25.315Z","content":"Work","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"{call_id}","name":"invoke_subagent"}}}}}}}}"#
+                ),
+            );
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/messages/report-{child}.json"),
+                &format!(
+                    r#"{{"sender":"{child}","timestamp":"2026-12-04T16:20:41.556Z","content":"37"}}"#
+                ),
+            );
+        }
+        // Parent wakes `revived` with `send_message` after its report.
+        write(
+            &dir,
+            &format!("brain/{revived}/.system_generated/messages/wake.json"),
+            &format!(
+                r#"{{"sender":"{root}","timestamp":"2026-12-04T16:21:22.949Z","content":"Follow up","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_wake","name":"send_message"}}}}}}}}"#
+            ),
+        );
+
+        assert_eq!(
+            active_children(&dir, root, &["call_revived".into(), "call_done".into()]),
+            vec!["call_revived".to_owned()]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn child_models_names_batch_model_only_when_children_agree() {
+        let dir = test_folder();
+        let root = "root-models";
+        let child_a = "child-a";
+        let child_b = "child-b";
+        for (child, role) in [(child_a, "Swarm Worker (a)"), (child_b, "Swarm Worker (b)")] {
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/subagents/{child}.json"),
+                &format!(
+                    r#"{{"conversationId":"{child}","subagentDescriptor":{{"role":"{role}"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+                ),
+            );
+            write(
+                &dir,
+                &format!("brain/{child}/.system_generated/messages/launch.json"),
+                &format!(
+                    r#"{{"sender":"{root}","content":"Work","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_batch","name":"swarm"}}}}}}}}"#
+                ),
+            );
+        }
+        write(
+            &dir,
+            &format!("brain/{child_a}/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-low\",\"content\":\"Done.\"}\n",
+        );
+        write(
+            &dir,
+            &format!("brain/{child_b}/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-low\",\"content\":\"Done.\"}\n",
+        );
+        assert_eq!(
+            child_models(&dir, root, &["call_batch".into()])
+                .get("call_batch")
+                .map(String::as_str),
+            Some("gemini-4-neon-low")
+        );
+
+        // Divergent models across a multi-child batch omit the batch model.
+        write(
+            &dir,
+            &format!("brain/{child_b}/.system_generated/logs/transcript.jsonl"),
+            "{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"model\":\"gemini-4-neon-high\",\"content\":\"Done.\"}\n",
+        );
+        assert!(child_models(&dir, root, &["call_batch".into()]).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn detached_child_ended_by_stop_notice_is_no_longer_active_unless_revived() {
+        let root = "root-stop";
+        let child = "child-stop";
+        let stopped_at = "2026-12-06T23:14:17.452478Z";
+        let before_stop = "2026-12-06T23:14:10Z";
+        let launch_step = r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-06T23:13:53Z","content":"Run the task."}"#;
+        let stop_notice = |reason: &str| {
+            format!(
+                r#"{{"id":"stop-notice","recipient":"{root}","sender":"system","priority":"MESSAGE_PRIORITY_LOW","timestamp":"{stopped_at}","content":"[Notice] All your subagents and background tasks have been stopped due to {reason}. If you want a subagent to continue working, it needs to be revived by sending it a new message."}}"#
+            )
+        };
+
+        type ExtraMessage<'a> = (&'a str, &'a str, bool);
+        let cases: &[(&str, &str, &str, Option<ExtraMessage<'_>>)] = &[
+            (
+                "waiting on killed background task",
+                "user force cancellation",
+                &format!(
+                    r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"{before_stop}"}}"#
+                ),
+                Some((
+                    "task-killed",
+                    &format!(
+                        r#"{{"id":"task-killed","sender":"{child}/task-2","recipient":"{child}","priority":"MESSAGE_PRIORITY_LOW","timestamp":"2026-12-06T23:14:17.467040Z","content":"Background task task-2 was stopped."}}"#
+                    ),
+                    true,
+                )),
+            ),
+            (
+                "canceled tool call",
+                "user force cancellation",
+                &format!(
+                    r#"{{"step_index":1,"type":"GENERIC","status":"CANCELED","created_at":"{before_stop}"}}"#
+                ),
+                None,
+            ),
+            (
+                "canceled planner response",
+                "user force cancellation",
+                &format!(
+                    r#"{{"step_index":1,"type":"PLANNER_RESPONSE","status":"CANCELED","created_at":"{before_stop}"}}"#
+                ),
+                None,
+            ),
+            (
+                "dequeued wake never answered",
+                "server restart",
+                &format!(
+                    r#"{{"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"{before_stop}","content":"<SYSTEM_MESSAGE>[Message] sender={child}/task-2 priority=MESSAGE_PRIORITY_HIGH content=Background task task-2 finished.</SYSTEM_MESSAGE>"}}"#
+                ),
+                Some((
+                    "task-wake",
+                    &format!(
+                        r#"{{"id":"task-wake","sender":"{child}/task-2","recipient":"{child}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-06T23:14:10.120Z","content":"Background task task-2 finished."}}"#
+                    ),
+                    false,
+                )),
+            ),
+        ];
+
+        for (name, reason, last_step, extra_msg) in cases {
+            let dir = test_folder();
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/subagents/{child}.json"),
+                &format!(
+                    r#"{{"conversationId":"{child}","subagentDescriptor":{{"typeName":"self","role":"self"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+                ),
+            );
+            write(
+                &dir,
+                &format!("brain/{child}/.system_generated/messages/launch.json"),
+                &format!(
+                    r#"{{"id":"launch","sender":"{root}","recipient":"{child}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-06T23:13:53.264Z","content":"Run the task.","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_child","name":"invoke_subagent"}}}}}}}}"#
+                ),
+            );
+            let mut receipts = serde_json::Map::new();
+            receipts.insert("launch".into(), json!(true));
+            if let Some((msg_id, msg_body, unread)) = extra_msg {
+                write(
+                    &dir,
+                    &format!("brain/{child}/.system_generated/messages/{msg_id}.json"),
+                    msg_body,
+                );
+                receipts.insert((*msg_id).into(), json!(!unread));
+            }
+            write(
+                &dir,
+                &format!("brain/{child}/.system_generated/messages/read.json"),
+                &Value::Object(receipts).to_string(),
+            );
+            write(
+                &dir,
+                &format!("brain/{child}/.system_generated/logs/transcript.jsonl"),
+                &format!("{launch_step}\n{last_step}\n"),
+            );
+            write(
+                &dir,
+                &format!("brain/{root}/.system_generated/messages/stop-notice.json"),
+                &stop_notice(reason),
+            );
+
+            assert!(
+                active_children(&dir, root, &["call_child".into()]).is_empty(),
+                "expected stopped child for case: {name}"
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // A child revived by the parent after the stop notice remains active.
+        let dir = test_folder();
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/subagents/{child}.json"),
+            &format!(
+                r#"{{"conversationId":"{child}","subagentDescriptor":{{"typeName":"self","role":"self"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{child}/.system_generated/messages/launch.json"),
+            &format!(
+                r#"{{"id":"launch","sender":"{root}","recipient":"{child}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-06T23:13:53.264Z","content":"Run the task.","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_child","name":"invoke_subagent"}}}}}}}}"#
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{child}/.system_generated/messages/revive.json"),
+            &format!(
+                r#"{{"id":"revive","sender":"{root}","recipient":"{child}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-06T23:15:02.004Z","content":"Pick the task up again."}}"#
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{child}/.system_generated/messages/read.json"),
+            r#"{"launch":true,"revive":true}"#,
+        );
+        write(
+            &dir,
+            &format!("brain/{child}/.system_generated/logs/transcript.jsonl"),
+            &format!(
+                "{launch_step}\n{{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{before_stop}\"}}\n"
+            ),
+        );
+        write(
+            &dir,
+            &format!("brain/{root}/.system_generated/messages/stop-notice.json"),
+            &stop_notice("user force cancellation"),
+        );
+        assert_eq!(
+            active_children(&dir, root, &["call_child".into()]),
+            vec!["call_child".to_owned()]
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

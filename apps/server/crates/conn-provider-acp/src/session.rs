@@ -3278,14 +3278,16 @@ impl Inner {
         let turn = state.mapper.current_provider_turn_id().map(str::to_owned);
         let session = state.session_id.clone().unwrap_or_default();
         drop(state);
-        let active = if let Some(profile) = self.config.app_data.clone() {
+        let (active, models) = if let Some(profile) = self.config.app_data.clone() {
             tokio::task::spawn_blocking(move || {
-                crate::antigravity_work::active_children(&profile, &session, &ids)
+                let active = crate::antigravity_work::active_children(&profile, &session, &ids);
+                let models = crate::antigravity_work::child_models(&profile, &session, &ids);
+                (active, models)
             })
             .await
             .unwrap_or_default()
         } else {
-            Vec::new()
+            (Vec::new(), std::collections::HashMap::new())
         };
         let mut state = self.state.lock().await;
         if state.generation != generation
@@ -3293,7 +3295,8 @@ impl Inner {
         {
             return;
         }
-        let out = state.mapper.idle_recorded_children(&active);
+        let mut out = state.mapper.update_subagent_models(&models);
+        out.extend(state.mapper.idle_recorded_children(&active));
         self.deliver_and_unlock(state, out).await;
     }
 

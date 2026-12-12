@@ -1141,6 +1141,39 @@ impl<E: Env> Mapper<E> {
             .collect()
     }
 
+    pub(crate) fn update_subagent_models(&mut self, models: &HashMap<String, String>) -> Vec<Out> {
+        let mut out = Vec::new();
+        if models.is_empty() {
+            return out;
+        }
+        let now = self.env.now();
+        let mut updated = Vec::new();
+        if let Some(turn) = self.turn.as_mut() {
+            for (native_task_id, subagent) in &mut turn.subagents.list {
+                let Some(model) = models
+                    .get(native_task_id)
+                    .map(|m| m.trim())
+                    .filter(|m| !m.is_empty())
+                else {
+                    continue;
+                };
+                if subagent.task["model"].as_str() == Some(model) {
+                    continue;
+                }
+                set(&mut subagent.task, "model", json!(model));
+                set(&mut subagent.task, "updatedAt", json!(now));
+                updated.push(subagent.task.clone());
+            }
+        }
+        for task in updated {
+            self.event(
+                json!({"type": "subagent.updated", "subagent": task}),
+                &mut out,
+            );
+        }
+        out
+    }
+
     pub(crate) fn idle_recorded_children(&mut self, active: &[String]) -> Vec<Out> {
         let mut out = Vec::new();
         for key in self.running_child_ids() {

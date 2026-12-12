@@ -10496,3 +10496,148 @@ async fn antigravity_queued_steer_refused_after_first_steer_completes_settles_tu
     assert_eq!(harness.terminals().len(), 1);
     assert_eq!(harness.terminals()[0]["status"], "completed");
 }
+
+#[tokio::test]
+async fn antigravity_reconcile_surfaces_child_model_and_idles_stop_noticed_child() {
+    let profile = std::env::temp_dir().join(format!(
+        "conn-acp-subagent-model-stop-{}",
+        conn_provider_support::ids::Env::uuid(&mut conn_provider_support::ids::SystemEnv)
+    ));
+    std::fs::create_dir_all(&profile).expect("create temp profile");
+    let mut harness = MockAgyHarness::open_with_profile("1.5.25", Some(profile.clone())).await;
+    let root = harness.session_id.clone();
+    let child = "child-stopped-1";
+
+    let write = |rel: &str, body: &str| {
+        let path = profile.join("antigravity-acp").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    };
+    write(
+        &format!("brain/{root}/.system_generated/subagents/{child}.json"),
+        &format!(
+            r#"{{"conversationId":"{child}","subagentDescriptor":{{"typeName":"self","role":"Researcher"}},"state":"SUBAGENT_STATE_ALIVE"}}"#
+        ),
+    );
+    write(
+        &format!("brain/{child}/.system_generated/messages/launch.json"),
+        &format!(
+            r#"{{"id":"launch","sender":"{root}","recipient":"{child}","priority":"MESSAGE_PRIORITY_HIGH","timestamp":"2026-12-06T23:13:53.264Z","content":"Inspect README","sourceMetadata":{{"tool":{{"conversationId":"{root}","toolCall":{{"id":"call_sub_1","name":"invoke_subagent","argumentsJson":"{{\"Role\":\"Researcher\",\"Prompt\":\"Inspect README\"}}"}}}}}}}}"#
+        ),
+    );
+    write(
+        &format!("brain/{child}/.system_generated/messages/read.json"),
+        r#"{"launch":true}"#,
+    );
+    write(
+        &format!("brain/{child}/.system_generated/logs/transcript.jsonl"),
+        concat!(
+            r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-06T23:13:53Z","content":"Inspect README"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon-high","created_at":"2026-12-06T23:14:10Z","content":"Checking README"}"#,
+            "\n",
+        ),
+    );
+    write(
+        &format!("brain/{root}/.system_generated/messages/stop-notice.json"),
+        &format!(
+            r#"{{"id":"stop-notice","recipient":"{root}","sender":"system","priority":"MESSAGE_PRIORITY_LOW","timestamp":"2026-12-06T23:14:17.452478Z","content":"[Notice] All your subagents and background tasks have been stopped due to user force cancellation."}}"#
+        ),
+    );
+
+    harness
+        .session
+        .start_turn(harness.turn_input("launch child", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+
+    // Emit the invoke_subagent tool call so the mapper tracks `call_sub_1` as running.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": root,
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_sub_1",
+                    "title": "Running invoke_subagent",
+                    "kind": "other",
+                    "status": "in_progress",
+                    "rawInput": {"TypeName": "self", "Role": "Researcher", "Prompt": "Inspect README"}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": root,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call_sub_1",
+                    "status": "completed",
+                    "rawOutput": {"conversationId": child}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "id": p1["id"],
+            "result": {"stopReason": "end_turn"}
+        }))
+        .await;
+    harness.drain().await;
+
+    let subagent_events: Vec<Value> = harness
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["type"] == "subagent.updated")
+        .cloned()
+        .collect();
+    assert!(
+        subagent_events.iter().any(|e| {
+            e["subagent"]["status"] == "running" && e["subagent"]["model"] == "gemini-4-neon-high"
+        }),
+        "expected running subagent.updated with model, got: {subagent_events:?}"
+    );
+    assert!(
+        subagent_events.iter().any(|e| {
+            e["subagent"]["status"] == "idle" && e["subagent"]["model"] == "gemini-4-neon-high"
+        }),
+        "expected idle subagent.updated after stop notice, got: {subagent_events:?}"
+    );
+    let duplicate_tool_items: Vec<Value> = harness
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e["type"] == "turn_item.updated"
+                && !matches!(
+                    e["turnItem"]["type"].as_str(),
+                    Some("subagent" | "user_message")
+                )
+                && e["turnItem"]["nativeItemRef"]["nativeId"]
+                    .as_str()
+                    .is_some_and(|id| id.contains("call_sub_1"))
+        })
+        .cloned()
+        .collect();
+    assert!(
+        duplicate_tool_items.is_empty(),
+        "invoke_subagent must not emit a duplicate tool turn_item alongside the subagent card: {duplicate_tool_items:?}"
+    );
+    assert!(
+        !harness.session.has_turn().await,
+        "turn must settle instead of waiting forever for a stop-noticed child"
+    );
+    let _ = std::fs::remove_dir_all(&profile);
+}

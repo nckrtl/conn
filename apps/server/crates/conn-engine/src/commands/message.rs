@@ -91,6 +91,26 @@ fn delivery(
                 .iter()
                 .any(|turn| turn["nodeId"] == run["rootNodeId"]))
     };
+    let active_goal = |run: &Value| -> StoreResult<bool> {
+        let Some(provider_thread_id) = run["providerThreadId"].as_str() else {
+            return Ok(false);
+        };
+        Ok(tx
+            .entity(&c.thread_id, "providerThreads", provider_thread_id)?
+            .is_some_and(|pt| pt["goal"]["status"] == "active"))
+    };
+    // Deliver PR-watch wakes into a running goal under the thread lock so it can act on them
+    // before it ends. Never interrupt or restart a turn for one.
+    let goal_pr_watch_notice = c.fresh_context != Some(true)
+        && c.dispatch_mode.kind == "queue_after_active"
+        && c.creation_source == "server"
+        && c.notification.as_ref().is_some_and(|n| {
+            let source = &n["source"];
+            source["kind"] == "monitor" && source.get("pullRequest").is_some_and(|pr| !pr.is_null())
+        });
+    if goal_pr_watch_notice && active_goal(&active)? && turn_running(&active)? {
+        return Ok((Delivery::Steer(active), None));
+    }
     let steer_target = match c.dispatch_mode.kind.as_str() {
         "steer_active" | "restart_active" => {
             let target_id = c.dispatch_mode.target_run_id.clone().unwrap_or_default();

@@ -75,7 +75,8 @@ async fn idle_release_uses_the_opened_provider_capability_and_the_operator_overr
     ] {
         let db = TempDb::new(&format!("provider-idle-{case}"));
         let clock = Arc::new(crate::ManualClock::at(1_800_000_000_000));
-        let mut provider = FakeProvider::new("claudeAgent");
+        let mut provider =
+            FakeProvider::new("claudeAgent").with_background_tasks_end_with_process(false);
         if native {
             provider = provider.with_native_resume();
         }

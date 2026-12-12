@@ -729,17 +729,47 @@ impl Inner {
             // An earlier attempt rolled the provider back; only a later step failed.
             row.clone()
         } else if request.portable {
-            if let Some(live) = self.live_thread(&request.thread_id)
-                && live.has_background_work()
-            {
-                return Err(RollbackFailure::Invalid(ACTIVE_BACKGROUND));
+            if let Some(live) = self.live_thread(&request.thread_id) {
+                if live.has_background_work() {
+                    return Err(RollbackFailure::Invalid(ACTIVE_BACKGROUND));
+                }
+                // T3 #51292: if the live session supports in-process fresh-session reset (ACP),
+                // open a fresh native session on the existing connection so any dev servers the
+                // agent started stay running, while preserving `connRestoreKeptHistory: true`.
+                if let Ok(provider_thread) = from_json(context.provider_thread.clone())
+                    && let Ok(snapshot) = live
+                        .session()
+                        .rollback_thread(RollbackThreadInput {
+                            provider_thread,
+                            target: RollbackTarget::ThreadStart {
+                                checkpoint_id: request.checkpoint_id.clone(),
+                            },
+                            provider_thread_turns: Vec::new(),
+                        })
+                        .await
+                {
+                    live.touch(self.clock.now_millis());
+                    let mut row = to_json(&snapshot.provider_thread);
+                    row["nativeMetadata"] = json!({"connRestoreKeptHistory":true});
+                    if let Ok(updated_thread) = from_json(row.clone()) {
+                        live.set_provider_thread(updated_thread);
+                    }
+                    row
+                } else {
+                    self.close_session(&request.thread_id).await;
+                    let mut row = context.provider_thread.clone();
+                    row["nativeThreadRef"] = Value::Null;
+                    row["providerSessionId"] = Value::Null;
+                    row["nativeMetadata"] = json!({"connRestoreKeptHistory":true});
+                    row
+                }
+            } else {
+                let mut row = context.provider_thread.clone();
+                row["nativeThreadRef"] = Value::Null;
+                row["providerSessionId"] = Value::Null;
+                row["nativeMetadata"] = json!({"connRestoreKeptHistory":true});
+                row
             }
-            self.close_session(&request.thread_id).await;
-            let mut row = context.provider_thread.clone();
-            row["nativeThreadRef"] = Value::Null;
-            row["providerSessionId"] = Value::Null;
-            row["nativeMetadata"] = json!({"connRestoreKeptHistory":true});
-            row
         } else {
             let live = self.rollback_session(&context).await?;
             live.touch(self.clock.now_millis());

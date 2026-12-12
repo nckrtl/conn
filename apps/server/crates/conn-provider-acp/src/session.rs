@@ -4440,7 +4440,14 @@ async fn handle_read_text_file(inner: &Arc<Inner>, generation: u64, id: RequestI
             .flatten()
             .filter_map(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(std::path::PathBuf::from)
+            .map(|root| {
+                let path = std::path::PathBuf::from(root);
+                if path.is_absolute() {
+                    path
+                } else {
+                    std::path::Path::new(&cwd).join(path)
+                }
+            })
             .collect();
         (runtime.connection.clone(), cwd, extra_roots)
     };

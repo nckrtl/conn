@@ -3,6 +3,7 @@
 
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TaskStatus } from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
+import { omegaDetailCandidate } from "./omega";
 
 export type StatusTone = "success" | "info" | "warning" | "destructive" | "muted";
 export type ImplementerMode = "per_subtask" | "shared" | "task";
@@ -349,10 +350,8 @@ export function taskEnvironment(task: TaskDetail): TaskEnvironment {
 
 /** Normalizes a raw Orbit task detail body (`{ data: task }`) with subtasks in position order. */
 export function normalizeTaskDetail(body: unknown): TaskDetail | null {
-  if (!body || typeof body !== "object") return null;
-  const obj = body as { data?: unknown; task?: unknown };
-  const candidate = (obj.data ?? obj.task ?? body) as TaskDetail;
-  if (!candidate || typeof candidate !== "object" || typeof candidate.id !== "number") return null;
+  const candidate = omegaDetailCandidate(body);
+  if (!candidate || typeof candidate.id !== "number" || typeof candidate.title !== "string") return null;
   const subtasks = Array.isArray(candidate.subtasks)
     ? candidate.subtasks
         .filter((sub) => sub && typeof sub === "object" && typeof sub.id === "number")

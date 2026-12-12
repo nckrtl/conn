@@ -12,6 +12,7 @@ import type {
 } from "@/types";
 import { formatDuration, formatRelativeTimeLabel, parseDateMs } from "./format";
 import { INSIGHTS, isInsightsPeriod } from "./insights";
+import { decodeTasksPage } from "./omega";
 
 /** Every lane in board order, with its label (native `TaskLane::ALL`). */
 export const ALL_LANES: readonly { id: TaskLane; label: string }[] = [
@@ -276,28 +277,13 @@ export function saveBoardSettings(settings: BoardSettings): void {
   }
 }
 
-/** The `{ data, meta: { next_cursor } }` list envelope (also accepts `tasks` / top-level cursor). */
+/**
+ * One page of `GET /api/v1/tasks`: rows off the contract (such as an unknown status) are left out.
+ * An envelope that is not `{ data: [...] }` reads as an empty page.
+ */
 export function extractTasksPage(body: unknown): { rows: TaskSummary[]; nextCursor: string | null } {
-  if (!body || typeof body !== "object") return { rows: [], nextCursor: null };
-  const obj = body as {
-    tasks?: unknown;
-    data?: unknown;
-    next_cursor?: unknown;
-    meta?: { next_cursor?: unknown } | null;
-  };
-  const list = Array.isArray(obj.data) ? obj.data : Array.isArray(obj.tasks) ? obj.tasks : [];
-  // A row off the contract is left out, not the whole answer.
-  const rows = list.filter(
-    (row): row is TaskSummary =>
-      !!row &&
-      typeof row === "object" &&
-      typeof (row as TaskSummary).id === "number" &&
-      typeof (row as TaskSummary).title === "string",
-  );
-  const metaCursor =
-    typeof obj.meta?.next_cursor === "string" && obj.meta.next_cursor.trim() ? obj.meta.next_cursor : null;
-  const topCursor = typeof obj.next_cursor === "string" && obj.next_cursor.trim() ? obj.next_cursor : null;
-  return { rows, nextCursor: metaCursor ?? topCursor };
+  const page = decodeTasksPage(body);
+  return page ? { rows: page.rows, nextCursor: page.nextCursor } : { rows: [], nextCursor: null };
 }
 
 export interface TasksError {

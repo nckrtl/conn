@@ -13,6 +13,7 @@ import type {
   TaskInsights,
 } from "@/types";
 import { formatDuration, formatIsoMs, formatTokens, jsRound, parseDateMs } from "./format";
+import { decodeOmegaInsights } from "./omega";
 
 export type InsightUnit = "percent" | "points" | "raw";
 export type InsightBetter = "lower" | "higher" | "neutral";
@@ -55,7 +56,7 @@ export function rawInsightValue(summary: InsightsSummary | undefined, id: Insigh
   if (!summary) return null;
   switch (id) {
     case "completed":
-      return num(summary.merged);
+      return num(summary.completed) ?? num(summary.merged);
     case "spent":
       return num(summary.tokens);
     case "tokens":
@@ -421,8 +422,15 @@ export function insightHint(id: InsightId, insights: TaskInsights | null): strin
   }
 }
 
-/** `GET /api/v1/task-insights`, decoded leniently: every number decodes on its own. */
+/**
+ * `GET /api/v1/task-insights`: Omega's per-Project rows first, else the legacy summary envelope.
+ */
 export function decodeTaskInsights(raw: unknown, period: InsightsPeriod): TaskInsights | null {
+  return decodeOmegaInsights(raw, period) ?? decodeLegacyTaskInsights(raw, period);
+}
+
+/** The legacy summary envelope, decoded leniently: every number decodes on its own. */
+export function decodeLegacyTaskInsights(raw: unknown, period: InsightsPeriod): TaskInsights | null {
   const root = raw && typeof raw === "object" && "data" in raw ? (raw as { data: unknown }).data : raw;
   if (!root || typeof root !== "object") return null;
   const obj = root as Record<string, unknown>;

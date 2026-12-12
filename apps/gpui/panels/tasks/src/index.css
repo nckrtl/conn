@@ -34,8 +34,10 @@
   --shell-divider: #2b2e32;
   --radius: 0.5rem;
 
-  /* Native tokens the host does not push: derived as conn-theme derives them. */
-  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 92%, var(--foreground));
+  /* Native tokens the host does not push, derived as conn-theme derives them (tokens.rs). Dark:
+     divider = mix_oklab(sidebar, 0.89, fg), header = mix_oklab(sidebar, 0.82, fg), so header =
+     mix_oklab(divider, 0.82 / 0.89, fg); highlight = fg at 8%. */
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 92.135%, var(--foreground));
   --shell-highlight: color-mix(in srgb, var(--foreground) 8%, transparent);
 
   /* Tasks surfaces, the native `TasksSurfaceColors::from_tokens` formulas. The panel background
@@ -46,32 +48,23 @@
   --tasks-chart-grid: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
   --tasks-popover-rule: color-mix(in oklab, var(--popover) 80%, var(--foreground));
   --tasks-merged: color-mix(in srgb, var(--info-foreground) 52%, var(--destructive));
-  /* Dark cards have no ring, as in the native panel. */
-  --tasks-card-ring: transparent;
-  --tasks-card-edge: transparent;
   --tasks-claude: #d97757;
   --diff-added: var(--success);
   --diff-removed: var(--destructive);
 
-  /* `dropdown-glass` menu shadow (dark). */
+  /* `dropdown-glass` menu shadow and `ConnTooltip` shadow (dark). */
   --tasks-menu-shadow: 0 18px 44px -18px rgb(0 0 0 / 0.8);
+  --tasks-tooltip-shadow: 0 4px 10px -2px rgb(0 0 0 / 0.24);
 }
 
 :root[data-appearance="light"] {
   color-scheme: light;
-  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 93%, var(--foreground));
+  /* Light: divider = mix_oklab(sidebar, 0.90, fg), header = mix_oklab(sidebar, 0.84, fg);
+     highlight = fg at 6%. */
+  --shell-divider-header: color-mix(in oklab, var(--shell-divider) 93.333%, var(--foreground));
   --shell-highlight: color-mix(in srgb, var(--foreground) 6%, transparent);
   --tasks-menu-shadow: 0 16px 40px -18px rgb(0 0 0 / 0.55);
-
-  /* Light themes put the shell control and the shell card a shade apart, so the native fills
-     alone leave cards and lanes invisible. Light follows the Conn web board the native panel was
-     ported from (`TasksPanel.tsx`, `TASK_CARD_FACE_CLASS`): lanes tinted by the 60% highlight,
-     cards on the shell card with a divider ring and a lighter top edge. */
-  --tasks-lane: color-mix(in srgb, var(--foreground) 3.6%, var(--background));
-  --tasks-card: var(--background);
-  --tasks-card-hover: color-mix(in srgb, var(--background) 70%, var(--tasks-lane));
-  --tasks-card-ring: var(--shell-divider);
-  --tasks-card-edge: color-mix(in oklab, var(--shell-divider) 96.5%, white);
+  --tasks-tooltip-shadow: 0 4px 10px -2px rgb(0 0 0 / 0.1);
 }
 
 @theme inline {
@@ -114,19 +107,25 @@
   --color-diff-added: var(--diff-added);
   --color-diff-removed: var(--diff-removed);
 
-  --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  /* GPUI's sans is `.SystemUIFont`, the macOS system font. */
+  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   /* conn-ui MONO_FONT is JetBrains Mono. */
   --font-mono:
     "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 
-  /* Native chrome sizes: UI 13/20, XS 12/16, SM 14/20. */
-  --text-ui: 0.8125rem;
-  --text-ui--line-height: 1.25rem;
-  --text-xs: 0.75rem;
-  --text-xs--line-height: 1rem;
-  --text-sm: 0.875rem;
-  --text-sm--line-height: 1.25rem;
+  /* Native chrome sizes (conn-ui chrome.rs): UI 13/20, XS 12/16, SM 14/20. */
+  --text-ui: 13px;
+  --text-ui--line-height: 20px;
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+}
+
+/* The root keeps the browser's 16px so Tailwind's rem spacing and sizes stay true pixels; only
+   the body text is 13/20, the kit's font size. */
+html {
+  font-size: 16px;
 }
 
 html,
@@ -139,9 +138,13 @@ body,
   background-color: var(--background);
   color: var(--foreground);
   font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+body,
+#root {
   font-size: 13px;
   line-height: 20px;
-  -webkit-font-smoothing: antialiased;
 }
 
 @layer base {
@@ -188,37 +191,39 @@ body,
   display: none;
 }
 
-/* Brief Markdown: Conn's chat Markdown, with headings kept at body size (`TaskDetail.tsx`). */
+/* Brief Markdown, as conn-markdown renders it: body 14/22.75 in the prose color, blocks 10.4px
+   apart, headings kept at body size (14/18.2 medium, `HeadingStyle::BodySize`), list items 4px
+   apart, code 13/21.125, quotes with a 2px 35% rule and a 12.8px inset. */
 .markdown-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 10.4px;
   font-size: 14px;
-  line-height: 22px;
-  color: color-mix(in srgb, var(--foreground) 90%, transparent);
+  line-height: 22.75px;
+  color: var(--foreground);
   overflow-wrap: anywhere;
 }
-.markdown-brief > :first-child {
-  margin-top: 0;
+.markdown-brief > * {
+  margin: 0;
 }
-.markdown-brief > :last-child {
-  margin-bottom: 0;
-}
-.markdown-brief p,
-.markdown-brief ul,
-.markdown-brief ol,
-.markdown-brief pre,
-.markdown-brief blockquote,
-.markdown-brief table {
-  margin: 0 0 12px;
-}
-.markdown-brief :is(h1, h2, h3, h4, h5, h6) {
-  margin: 18px 0 8px;
+.markdown-brief :is(h1, h2, h3, h4, h5) {
   font-size: 14px;
-  line-height: 20px;
+  line-height: 18.2px;
   font-weight: 500;
   color: var(--foreground);
 }
+.markdown-brief h6 {
+  font-size: 14px;
+  line-height: 18.2px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
 .markdown-brief ul,
 .markdown-brief ol {
-  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 22px;
 }
 .markdown-brief ul {
   list-style: disc;
@@ -226,7 +231,7 @@ body,
 .markdown-brief ol {
   list-style: decimal;
 }
-.markdown-brief li + li {
+.markdown-brief li > :is(ul, ol) {
   margin-top: 4px;
 }
 .markdown-brief li::marker {
@@ -234,7 +239,6 @@ body,
 }
 .markdown-brief strong {
   font-weight: 600;
-  color: var(--foreground);
 }
 .markdown-brief a {
   color: var(--info-foreground);
@@ -246,9 +250,9 @@ body,
 }
 .markdown-brief code {
   font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
   background: color-mix(in srgb, var(--foreground) 7%, transparent);
-  padding: 1px 5px;
+  padding: 1px 4px;
   border-radius: 4px;
 }
 .markdown-brief pre {
@@ -257,25 +261,25 @@ body,
   padding: 10px 12px;
   border-radius: 8px;
   overflow-x: auto;
-  line-height: 18px;
+  font-size: 13px;
+  line-height: 21.125px;
 }
 .markdown-brief pre code {
   background: transparent;
   padding: 0;
 }
 .markdown-brief blockquote {
-  border-left: 2px solid var(--shell-divider-header);
-  padding-left: 12px;
-  color: var(--muted-foreground);
+  border-left: 2px solid color-mix(in srgb, var(--foreground) 35%, transparent);
+  padding-left: 12.8px;
 }
 .markdown-brief hr {
   border: 0;
   border-top: 1px solid var(--shell-divider);
-  margin: 16px 0;
 }
 .markdown-brief table {
   border-collapse: collapse;
   font-size: 13px;
+  line-height: 20px;
   display: block;
   overflow-x: auto;
 }
@@ -286,7 +290,6 @@ body,
 }
 .markdown-brief th {
   font-weight: 500;
-  background: color-mix(in srgb, var(--foreground) 4%, transparent);
 }
 .markdown-brief input[type="checkbox"] {
   margin-right: 6px;

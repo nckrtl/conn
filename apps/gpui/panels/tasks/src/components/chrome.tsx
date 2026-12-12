@@ -157,24 +157,24 @@ export function LoadingState({ label }: { label: string }) {
   );
 }
 
+/** `TOOLTIP_SHOW_DELAY`: every `conn_tooltip` waits 600ms. */
 const TOOLTIP_SHOW_DELAY_MS = 600;
-const TOOLTIP_FAST_DELAY_MS = 150;
-let lastTooltipHiddenAt = 0;
+/** The popup sits 12px clear of the pointer, as gpui-kit places it. */
+const TOOLTIP_POINTER_GAP_PX = 12;
 
 /**
- * Conn's hover tooltip (`conn_tooltip`): shows after 600ms (150ms right after another closed),
- * below the trigger, kept inside the window.
+ * Conn's hover tooltip (`ConnTooltip`): after 600ms, a 6px-radius popover-coloured box with the
+ * theme border, 8×4 padding, 12/16.5 text up to 320px wide, 12px below and right of the pointer.
  */
 export function Tooltip({
   text,
   children,
-  maxWidth = 260,
 }: {
   text: string | null | undefined;
   children: ReactElement<Record<string, unknown>>;
-  maxWidth?: number;
 }) {
-  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
+  const pointer = useRef({ x: 0, y: 0 });
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubble = useRef<HTMLDivElement | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
@@ -185,10 +185,7 @@ export function Tooltip({
   }, []);
   const hide = useCallback(() => {
     clear();
-    setAnchor((prev) => {
-      if (prev) lastTooltipHiddenAt = Date.now();
-      return null;
-    });
+    setAnchor(null);
     setPos(null);
   }, [clear]);
   useEffect(() => clear, [clear]);
@@ -196,12 +193,12 @@ export function Tooltip({
   useLayoutEffect(() => {
     if (!anchor || !bubble.current) return;
     const rect = bubble.current.getBoundingClientRect();
-    const margin = 6;
-    let left = anchor.left + anchor.width / 2 - rect.width / 2;
-    left = Math.max(margin, Math.min(left, window.innerWidth - rect.width - margin));
-    let top = anchor.bottom + 6;
-    if (top + rect.height > window.innerHeight - margin) top = anchor.top - rect.height - 6;
-    setPos({ left, top: Math.max(margin, top) });
+    const gap = TOOLTIP_POINTER_GAP_PX;
+    let left = anchor.x + gap;
+    let top = anchor.y + gap;
+    if (left + rect.width > window.innerWidth - 4) left = Math.max(4, anchor.x - gap - rect.width);
+    if (top + rect.height > window.innerHeight - 4) top = Math.max(4, anchor.y - gap - rect.height);
+    setPos({ left, top });
   }, [anchor]);
 
   // The same tree with or without text, so a trigger never remounts (and loses focus) when its
@@ -209,16 +206,20 @@ export function Tooltip({
   if (!text) return <>{children}</>;
   const props = children.props as {
     onMouseEnter?: (event: React.MouseEvent<HTMLElement>) => void;
+    onMouseMove?: (event: React.MouseEvent<HTMLElement>) => void;
     onMouseLeave?: (event: React.MouseEvent<HTMLElement>) => void;
     onMouseDown?: (event: React.MouseEvent<HTMLElement>) => void;
   };
   const trigger = cloneElement(children, {
     onMouseEnter: (event: React.MouseEvent<HTMLElement>) => {
       props.onMouseEnter?.(event);
-      const target = event.currentTarget;
+      pointer.current = { x: event.clientX, y: event.clientY };
       clear();
-      const delay = Date.now() - lastTooltipHiddenAt < 400 ? TOOLTIP_FAST_DELAY_MS : TOOLTIP_SHOW_DELAY_MS;
-      timer.current = setTimeout(() => setAnchor(target.getBoundingClientRect()), delay);
+      timer.current = setTimeout(() => setAnchor({ ...pointer.current }), TOOLTIP_SHOW_DELAY_MS);
+    },
+    onMouseMove: (event: React.MouseEvent<HTMLElement>) => {
+      props.onMouseMove?.(event);
+      pointer.current = { x: event.clientX, y: event.clientY };
     },
     onMouseLeave: (event: React.MouseEvent<HTMLElement>) => {
       props.onMouseLeave?.(event);
@@ -237,8 +238,8 @@ export function Tooltip({
             <div
               ref={bubble}
               role="tooltip"
-              className="pointer-events-none fixed z-50 rounded-md border border-shell-divider bg-popover px-2 py-1 text-xs text-popover-foreground shadow-[0_6px_16px_-4px_rgb(0_0_0/0.3)]"
-              style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, maxWidth }}
+              className="pointer-events-none fixed z-50 max-w-[320px] rounded-[6px] border border-border bg-popover px-[8px] py-[4px] text-[12px] leading-[16.5px] text-popover-foreground"
+              style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, boxShadow: "var(--tasks-tooltip-shadow)" }}
             >
               {text}
             </div>,

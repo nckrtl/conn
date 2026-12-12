@@ -5,7 +5,6 @@ import { EmptyState, IconButton, LoadingState } from "@/components/chrome";
 import { type AgentOpen, type DetailNavigation, TaskDetailView } from "@/components/TaskDetailView";
 import {
   type TasksError,
-  extractTasksPage,
   loadBoardSettings,
   normalizeHiddenLanes,
   parsePullRequestUrlParts,
@@ -14,6 +13,7 @@ import {
 } from "@/lib/board";
 import { normalizeTaskDetail } from "@/lib/detail";
 import { decodeTaskInsights } from "@/lib/insights";
+import { decodeTasksPage, hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
@@ -39,6 +39,13 @@ const LIST_POLL_MS = 30_000;
 const CLOCK_TICK_MS = 60_000;
 const MAX_LIST_PAGES = 8;
 
+/** A Gateway read below `/api/v1` as JSON; throws when it fails, for best-effort callers. */
+async function gatewayJson(bridge: ConnPanelBridgeConfig, path: string): Promise<unknown> {
+  const res = await orbitGatewayGet(bridge, `${ORBIT_BASE}${path}`);
+  if (res.error) throw new Error(res.error);
+  return res.body;
+}
+
 function errorFrom(err: unknown): TasksError {
   return {
     message: `The Orbit Gateway did not answer: ${err instanceof Error ? err.message : String(err)}`,
@@ -53,7 +60,6 @@ export function App() {
   const [liveStatus, setLiveStatus] = useState<TasksLiveStatus>("connecting");
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [listLoaded, setListLoaded] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
   const [listError, setListError] = useState<TasksError | null>(null);
   const [insights, setInsights] = useState<TaskInsights | null>(null);
   const [settings, setSettings] = useState<BoardSettings>(() => loadBoardSettings());
@@ -95,14 +101,13 @@ export function App() {
     const reqId = ++listReqIdRef.current;
     const hadTasks = stateRef.current.tasks.length > 0;
     if (!quiet && !hadTasks) setListLoaded(false);
-    setRefreshing(hadTasks);
     try {
       const all: TaskSummary[] = [];
       let cursor: string | null = null;
       for (let page = 0; page < MAX_LIST_PAGES; page++) {
         const qs = new URLSearchParams({ limit: "100" });
         if (cursor) qs.set("cursor", cursor);
-        const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/conn/tasks?${qs.toString()}`);
+        const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/tasks?${qs.toString()}`);
         if (reqId !== listReqIdRef.current) return;
         if (res.error) {
           // A failed refresh keeps the board it already shows.
@@ -112,13 +117,23 @@ export function App() {
           setListLoaded(true);
           return;
         }
-        const { rows, nextCursor } = extractTasksPage(res.body);
-        all.push(...rows);
-        cursor = nextCursor;
+        const page = decodeTasksPage(res.body);
+        if (!page) {
+          if (!quiet || stateRef.current.tasks.length === 0) {
+            setListError({ message: "The Orbit Gateway sent an unexpected /tasks response.", status: res.status, code: null });
+          }
+          setListLoaded(true);
+          return;
+        }
+        all.push(...page.rows);
+        cursor = page.nextCursor;
         if (!cursor) break;
       }
       if (reqId !== listReqIdRef.current) return;
-      setTasks(all);
+      // Omega links Instances by ID; read their workspaces best-effort.
+      const hydrated = await hydrateTaskWorkspaces(all, (path) => gatewayJson(activeBridge, path));
+      if (reqId !== listReqIdRef.current) return;
+      setTasks(hydrated);
       setListError(null);
       setListLoaded(true);
       setNowMs(Date.now());
@@ -126,8 +141,6 @@ export function App() {
       if (reqId !== listReqIdRef.current) return;
       if (!quiet || stateRef.current.tasks.length === 0) setListError(errorFrom(err));
       setListLoaded(true);
-    } finally {
-      if (reqId === listReqIdRef.current) setRefreshing(false);
     }
   }, []);
 
@@ -163,7 +176,7 @@ export function App() {
     if (!quiet) setDetailError(null);
     const stale = () => reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId;
     try {
-      const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/conn/tasks/${taskId}`);
+      const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/tasks/${taskId}`);
       if (stale()) return;
       const hasTask = stateRef.current.detail?.id === taskId;
       if (res.error || !res.body) {
@@ -175,11 +188,13 @@ export function App() {
       }
       const decoded = normalizeTaskDetail(res.body);
       if (decoded) {
-        setDetail(decoded);
+        const [hydrated] = await hydrateTaskWorkspaces([decoded], (path) => gatewayJson(activeBridge, path));
+        if (stale()) return;
+        setDetail(hydrated ?? decoded);
         setDetailError(null);
       } else if (!quiet || !hasTask) {
         setDetailError({
-          message: `The Orbit Gateway sent an unexpected /conn/tasks/${taskId} response.`,
+          message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`,
           status: res.status,
           code: null,
         });
@@ -265,7 +280,10 @@ export function App() {
         updateSettings,
         fetchInsights: async (period) => {
           const activeBridge = stateRef.current.bridge;
-          return activeBridge ? fetchInsights(activeBridge, period) : null;
+          const fetched = activeBridge ? await fetchInsights(activeBridge, period) : null;
+          // A read of the board's own period refreshes the strip too.
+          if (fetched && period === stateRef.current.settings.insightPeriod) setInsights(fetched);
+          return fetched;
         },
       }),
     [fetchInsights, openTask, showBoard, updateSettings],
@@ -345,7 +363,6 @@ export function App() {
         liveStatus={liveStatus}
         notice={actionNotice}
         expandedSubtasks={expandedSubtasks}
-        onDismissNotice={() => setActionNotice(null)}
         onBack={showBoard}
         onRetry={() => void loadTaskDetail(navigation.taskId, false)}
         onOpenSubtask={(subtaskId, tab) =>
@@ -393,8 +410,6 @@ export function App() {
           settings={settings}
           settingsOpen={settingsOpen}
           expandedInsight={expandedInsight}
-          liveStatus={liveStatus}
-          refreshing={refreshing}
           nowMs={nowMs}
           onQueryChange={setQuery}
           onToggleSettings={() => setSettingsOpen((open) => !open)}

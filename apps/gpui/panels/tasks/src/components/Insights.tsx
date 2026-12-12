@@ -20,7 +20,8 @@ import {
 } from "@/lib/insights";
 import { DASH } from "@/lib/format";
 import type { InsightId, InsightsPeriod, TaskInsights } from "@/types";
-import { AXIS_TOP_OVERHANG_PX, Sparkline, TrendChart } from "./Charts";
+import { AXIS_TOP_OVERHANG_PX } from "@/lib/chartGeometry";
+import { Sparkline, TrendChart } from "./Charts";
 import { IconButton, Tooltip } from "./chrome";
 import { Icon } from "./Icon";
 
@@ -49,7 +50,7 @@ function ChangeIndicator({ spec, result }: { spec: InsightSpec; result: InsightR
           : "var(--muted-foreground)";
   const down = insightChangeTrend(result.change);
   return (
-    <span className="flex shrink-0 items-center gap-1 text-ui tabular-nums" style={{ color }}>
+    <span className="flex shrink-0 items-center gap-1 text-ui" style={{ color }}>
       {down !== null ? <Icon name={down ? "trend-down" : "trend-up"} size={14} /> : null}
       {text}
     </span>
@@ -97,7 +98,7 @@ function InsightCard({
         <span className="truncate text-sm text-muted-foreground">{spec.label}</span>
         <span className="flex min-w-0 items-baseline gap-2">
           <span
-            className="shrink-0 text-[18px] leading-6 font-medium tabular-nums"
+            className="shrink-0 text-[18px] leading-6 font-medium"
             style={{
               color: formatted !== null ? "var(--foreground)" : "color-mix(in srgb, var(--muted-foreground) 60%, transparent)",
             }}
@@ -139,7 +140,7 @@ function InsightDetail({
       </div>
       <div className="h-5 shrink-0 truncate pr-8 text-sm text-muted-foreground">{spec.label}</div>
       <div className="flex h-6 min-w-0 shrink-0 items-baseline gap-2 whitespace-nowrap">
-        <span className="shrink-0 text-[18px] leading-6 font-medium text-foreground tabular-nums">{formatted}</span>
+        <span className="shrink-0 text-[18px] leading-6 font-medium text-foreground">{formatted}</span>
         <ChangeIndicator spec={spec} result={result} />
         <span className="ml-auto min-w-0 truncate text-ui text-muted-foreground">{legend}</span>
       </div>

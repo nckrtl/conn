@@ -24,17 +24,13 @@ import {
 } from "@/lib/detail";
 import { DASH, formatDiffCount } from "@/lib/format";
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TasksDetailTab, TasksLiveStatus } from "@/types";
-import { pullRequestPresentation, liveStatusLabel } from "./Board";
-import { useElementSize } from "./Charts";
+import { liveStatusLabel, pullRequestPresentation } from "@/lib/presentation";
 import { LoadingState, Tooltip } from "./chrome";
 import { Icon, type IconName, ProviderMark } from "./Icon";
 
 const DETAIL_PAD_X_PX = 18;
 const NAV_HEIGHT_PX = 49;
 const META_LABEL_WIDTH_PX = 120;
-/** From this panel width the metadata moves into a sidebar beside the tabs. */
-const WIDE_LAYOUT_MIN_PX = 760;
-const SIDEBAR_WIDTH_PX = 280;
 
 export interface DetailNavigation {
   taskId: number;
@@ -59,7 +55,6 @@ export interface TaskDetailViewProps {
   liveStatus: TasksLiveStatus;
   notice: string | null;
   expandedSubtasks: ReadonlySet<number>;
-  onDismissNotice: () => void;
   onBack: () => void;
   onRetry: () => void;
   onOpenSubtask: (subtaskId: number | null, tab: TasksDetailTab | null) => void;
@@ -148,7 +143,7 @@ export function TaskDetailView(props: TaskDetailViewProps) {
         <Icon name="unplug" size={20} className="text-muted-foreground" />
         <div className="flex flex-col items-center gap-1 text-ui">
           <div className="font-medium text-foreground">{notice.title}</div>
-          <div className="max-w-[380px] text-muted-foreground">{props.error.message}</div>
+          <div className="text-muted-foreground">{props.error.message}</div>
         </div>
         <button
           type="button"
@@ -201,24 +196,16 @@ export function TaskDetailView(props: TaskDetailViewProps) {
         )}
         <span
           role="status"
-          className="ml-auto shrink-0 pr-1"
+          className="ml-auto shrink-0"
           style={{ color: "color-mix(in srgb, var(--muted-foreground) 70%, transparent)" }}
         >
           {liveStatusLabel(props.liveStatus)}
         </span>
       </nav>
       {props.notice ? (
-        <div className="m-1 flex items-center gap-2 rounded-lg bg-warning/10 px-3 py-2 text-ui text-warning">
+        <div className="m-[4px] flex items-center gap-[8px] rounded-[8px] bg-warning/10 px-[12px] py-[8px] text-[13px] leading-[20px] text-warning">
           <Icon name="error-circle" size={16} />
-          <span className="min-w-0 flex-1">{props.notice}</span>
-          <button
-            type="button"
-            aria-label="Dismiss"
-            onClick={props.onDismissNotice}
-            className="flex size-6 cursor-pointer items-center justify-center rounded-full hover:bg-shell-highlight"
-          >
-            <Icon name="close" size={14} />
-          </button>
+          <div className="min-w-0">{props.notice}</div>
         </div>
       ) : null}
       {body}
@@ -228,8 +215,6 @@ export function TaskDetailView(props: TaskDetailViewProps) {
 
 function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: Subtask | null }) {
   const { detail: task, subtask, navigation } = props;
-  const [ref, size] = useElementSize<HTMLDivElement>();
-  const wide = size.width >= WIDE_LAYOUT_MIN_PX;
   const tab: TasksDetailTab = subtask && navigation.tab === "subtasks" ? "brief" : navigation.tab;
   const agents = agentsFor(task, subtask?.id ?? null);
   const agentsCount = agents.current.length + agents.earlier.length;
@@ -240,77 +225,49 @@ function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: 
   else if (tab === "subtasks" && !subtask) tabBody = <SubtasksList {...props} task={task} />;
   else tabBody = <Brief task={task} subtask={subtask} onOpenLink={props.onOpenPullRequest} />;
 
-  const keyValues = subtask ? null : <KeyValues task={task} onOpenPullRequest={props.onOpenPullRequest} labelWidth={wide ? 96 : META_LABEL_WIDTH_PX} />;
-  const tabsAndContent = (
-    <>
-      <TaskTabs task={task} isSubtask={subtask !== null} active={tab} agentsCount={agentsCount} onSelect={props.onSetTab} />
-      <div className="w-full pt-[18px] pb-8" style={{ paddingInline: DETAIL_PAD_X_PX }}>
-        {tabBody}
-      </div>
-    </>
-  );
-
   return (
-    <div ref={ref} role="region" aria-label="Task detail" className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
+    <div role="region" aria-label="Task detail" className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
       {/* The title stays fixed under the breadcrumbs; only the content below it scrolls. */}
-      <div className="w-full shrink-0 py-3.5" style={{ paddingInline: DETAIL_PAD_X_PX }}>
-        <h1 className="m-0 text-[18px] leading-6 font-medium text-foreground [overflow-wrap:anywhere]">{titleText}</h1>
+      <div className="w-full shrink-0 py-[14px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
+        <h1 className="m-0 text-[18px] leading-[24px] font-medium text-foreground [overflow-wrap:anywhere]">{titleText}</h1>
       </div>
-      {wide && keyValues ? (
-        <div className="flex min-h-0 w-full flex-1">
-          <div className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto">{tabsAndContent}</div>
-          <aside
-            aria-label="Task details"
-            className="min-h-0 shrink-0 overflow-y-auto border-l border-shell-divider py-3"
-            style={{ width: SIDEBAR_WIDTH_PX, paddingInline: 16 }}
-          >
-            {keyValues}
-          </aside>
+      <div className="min-h-0 w-full flex-1 overflow-x-hidden overflow-y-auto">
+        {subtask ? null : (
+          <div className="w-full py-[16px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
+            <KeyValues task={task} onOpenPullRequest={props.onOpenPullRequest} />
+          </div>
+        )}
+        <TaskTabs task={task} isSubtask={subtask !== null} active={tab} agentsCount={agentsCount} onSelect={props.onSetTab} />
+        <div className="w-full pt-[18px] pb-[32px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
+          {tabBody}
         </div>
-      ) : (
-        <div className="min-h-0 w-full flex-1 overflow-x-hidden overflow-y-auto">
-          {keyValues ? (
-            <div className="w-full py-4" style={{ paddingInline: DETAIL_PAD_X_PX }}>
-              {keyValues}
-            </div>
-          ) : null}
-          {tabsAndContent}
-        </div>
-      )}
+      </div>
     </div>
   );
 }
 
-function MetaRow({ icon, label, labelWidth, children }: { icon: IconName; label: string; labelWidth: number; children: ReactNode }) {
+function MetaRow({ icon, label, children }: { icon: IconName; label: string; children: ReactNode }) {
   return (
-    <div className="flex min-h-7 w-full items-center gap-2 text-sm">
-      <div className="flex shrink-0 items-center gap-1.5 text-muted-foreground" style={{ width: labelWidth }}>
+    <div className="flex min-h-[28px] w-full items-center gap-[8px] text-[14px] leading-[20px]">
+      <div className="flex shrink-0 items-center gap-[6px] text-muted-foreground" style={{ width: META_LABEL_WIDTH_PX }}>
         <Icon name={icon} size={14} />
         <span className="truncate">{label}</span>
       </div>
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 text-foreground">{children}</div>
+      <div className="flex min-w-0 flex-1 items-center gap-[6px] text-foreground">{children}</div>
     </div>
   );
 }
 
 function DiffStat({ added, deleted }: { added: number; deleted: number }) {
   return (
-    <span className="flex shrink-0 items-baseline gap-1 tabular-nums">
+    <span className="flex shrink-0 items-baseline gap-1">
       <span className="text-diff-added">+{formatDiffCount(added)}</span>
       <span className="text-diff-removed">-{formatDiffCount(deleted)}</span>
     </span>
   );
 }
 
-function KeyValues({
-  task,
-  labelWidth,
-  onOpenPullRequest,
-}: {
-  task: TaskDetail;
-  labelWidth: number;
-  onOpenPullRequest: (url: string) => void;
-}) {
+function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRequest: (url: string) => void }) {
   const environment = taskEnvironment(task);
   const usage = taskUsage(task.metrics);
   const envState: [string, boolean] | null =
@@ -328,10 +285,10 @@ function KeyValues({
   const prLabel = pr?.state === "open" ? "Open" : pr?.state === "merged" ? "Merged" : pr?.state === "closed" ? "Closed" : "Pull request";
   return (
     <div className="flex w-full flex-col gap-1.5">
-      <MetaRow icon="circle" label="Status" labelWidth={labelWidth}>
+      <MetaRow icon="circle" label="Status">
         <span className="truncate">{taskStatusText(task.status)}</span>
       </MetaRow>
-      <MetaRow icon="server" label="Workspace" labelWidth={labelWidth}>
+      <MetaRow icon="server" label="Workspace">
         {workspace ? (
           <>
             <span className="min-w-0 truncate">{workspace.name}</span>
@@ -344,12 +301,12 @@ function KeyValues({
         )}
       </MetaRow>
       {workspace?.branch ? (
-        <MetaRow icon="branch" label="Branch" labelWidth={labelWidth}>
+        <MetaRow icon="branch" label="Branch">
           <span className="min-w-0 truncate text-muted-foreground">{workspace.branch}</span>
         </MetaRow>
       ) : null}
       {pr && prLook ? (
-        <MetaRow icon="pull-request" label="Pull request" labelWidth={labelWidth}>
+        <MetaRow icon="pull-request" label="Pull request">
           <button
             type="button"
             aria-label="Linked pull request"
@@ -358,16 +315,16 @@ function KeyValues({
           >
             <Icon name={prLook.icon} size={14} style={{ color: prLook.color }} />
             <span className="min-w-0 truncate">{prLabel}</span>
-            <span className="shrink-0 text-muted-foreground tabular-nums">#{pr.number}</span>
+            <span className="shrink-0 text-muted-foreground">#{pr.number}</span>
           </button>
         </MetaRow>
       ) : null}
-      <MetaRow icon="usage" label="Usage" labelWidth={labelWidth}>
-        <Tooltip text={usage.description} maxWidth={320}>
-          <span className="min-w-0 truncate tabular-nums">{usage.text}</span>
+      <MetaRow icon="usage" label="Usage">
+        <Tooltip text={usage.description}>
+          <span className="min-w-0 truncate">{usage.text}</span>
         </Tooltip>
       </MetaRow>
-      <MetaRow icon="file-diff" label="Changes" labelWidth={labelWidth}>
+      <MetaRow icon="file-diff" label="Changes">
         {usage.lines === null ? (
           <span className="text-muted-foreground">Not reported yet</span>
         ) : usage.lines[0] === 0 && usage.lines[1] === 0 ? (
@@ -415,7 +372,7 @@ function TaskTabs({
             } ${selected ? "text-foreground" : "text-muted-foreground hover:text-foreground/85"}`}
           >
             {tab.label}
-            {tab.count !== null ? <span className="font-normal text-muted-foreground tabular-nums">{tab.count}</span> : null}
+            {tab.count !== null ? <span className="font-normal text-muted-foreground">{tab.count}</span> : null}
             {selected ? (
               <span className="absolute right-0 -bottom-px left-0 h-0.5" style={{ background: "color-mix(in srgb, var(--foreground) 80%, transparent)" }} />
             ) : null}
@@ -491,13 +448,13 @@ function SubtaskSummary({ task, subtask }: { task: TaskDetail; subtask: Subtask 
         <span className="min-w-0 flex-1 truncate font-medium" style={{ color: "color-mix(in srgb, var(--foreground) 90%, transparent)" }}>
           {subtaskStatusText(subtask, task)}
         </span>
-        <span className="shrink-0 text-muted-foreground tabular-nums">
+        <span className="shrink-0 text-muted-foreground">
           {subtask.position} of {task.subtasks.length}
         </span>
       </div>
       <div className="flex min-h-7 w-full items-center gap-2 text-muted-foreground">
         <Icon name="usage" size={14} />
-        <span className="min-w-0 flex-1 truncate tabular-nums">{subtaskMetaText(subtask.metrics)}</span>
+        <span className="min-w-0 flex-1 truncate">{subtaskMetaText(subtask.metrics)}</span>
         <span className="shrink-0">
           <SubtaskDiff metrics={subtask.metrics} />
         </span>
@@ -509,7 +466,7 @@ function SubtaskSummary({ task, subtask }: { task: TaskDetail; subtask: Subtask 
 function AgentIcon({ agent, tone }: { agent: TaskAgent; tone: StatusTone }) {
   return (
     <span className="relative flex size-4 shrink-0 items-center justify-center">
-      <ProviderMark provider={agent.provider ?? agent.model} size={14} color="var(--muted-foreground)" />
+      <ProviderMark provider={agent.provider} size={14} color="var(--muted-foreground)" />
       <span
         aria-hidden
         className="absolute size-2 rounded-full"
@@ -597,7 +554,7 @@ function SubtasksList(props: TaskDetailViewProps & { task: TaskDetail }) {
                     </span>
                   ) : null}
                 </div>
-                <div className="text-ui leading-[19px] text-muted-foreground tabular-nums">{subtaskRowMeta(subtask, task)}</div>
+                <div className="text-ui leading-[19px] text-muted-foreground">{subtaskRowMeta(subtask, task)}</div>
               </div>
             </div>
             {expanded ? (

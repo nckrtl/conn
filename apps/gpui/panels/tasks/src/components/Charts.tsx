@@ -1,6 +1,15 @@
 // Sparklines and the expanded trend chart (native `panels/tasks/charts.rs`, `InsightCharts.tsx`).
 
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useState } from "react";
+import {
+  AXIS_LABEL_WIDTH_PX,
+  AXIS_LINE_HEIGHT_PX,
+  CHART_MARGIN_BOTTOM_PX,
+  CHART_MARGIN_LEFT_PX,
+  CHART_MARGIN_RIGHT_PX,
+  CHART_MARGIN_TOP_PX,
+} from "@/lib/chartGeometry";
+import { useElementSize } from "@/lib/useElementSize";
 import { formatChartDateLabel } from "@/lib/format";
 import {
   SPARKLINE_BASE_HEIGHT_PX,
@@ -18,34 +27,6 @@ const SPARKLINE_STROKE_OPACITY = 0.7;
 /** Conn's `<Fade opacity={0.22}>`: the top of the area gradient under the line, in both charts. */
 const SERIES_AREA_OPACITY = 0.22;
 
-const AXIS_LABEL_WIDTH_PX = 40;
-export const CHART_MARGIN_LEFT_PX = 44;
-const CHART_MARGIN_TOP_PX = 6;
-const CHART_MARGIN_RIGHT_PX = 4;
-const CHART_MARGIN_BOTTOM_PX = 24;
-const AXIS_LINE_HEIGHT_PX = 14;
-/** How far the first y label's text box starts above the chart's top edge. */
-export const AXIS_TOP_OVERHANG_PX = AXIS_LINE_HEIGHT_PX / 2 - CHART_MARGIN_TOP_PX;
-
-export function useElementSize<T extends HTMLElement>() {
-  const ref = useRef<T | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const measure = () => {
-      const rect = el.getBoundingClientRect();
-      setSize((prev) =>
-        prev.width === rect.width && prev.height === rect.height ? prev : { width: rect.width, height: rect.height },
-      );
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-  return [ref, size] as const;
-}
 
 function polyline(points: Array<[number, number]>): string {
   return points.map(([x, y]) => `${x.toFixed(2)},${y.toFixed(2)}`).join(" ");
@@ -229,12 +210,12 @@ export function TrendChart({ insightId, points }: { insightId: InsightId; points
           <div className="flex items-center gap-2">
             <span className="size-2 shrink-0 rounded-full bg-foreground" />
             <span className="flex-1 text-foreground">All providers</span>
-            <span className="text-foreground tabular-nums">{formatInsightValue(insightId, activePoint.value)}</span>
+            <span className="text-foreground">{formatInsightValue(insightId, activePoint.value)}</span>
           </div>
           <div className="mt-1 flex items-center gap-2 border-t border-tasks-popover-rule pt-1">
             <span className="w-2 shrink-0" />
             <span className="flex-1 font-medium text-foreground">Total</span>
-            <span className="font-medium text-foreground tabular-nums">
+            <span className="font-medium text-foreground">
               {formatInsightValue(insightId, activePoint.value)}
             </span>
           </div>

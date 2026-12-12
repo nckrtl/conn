@@ -17,15 +17,14 @@ import type {
   BoardSettings,
   InsightId,
   InsightsPeriod,
-  PullRequestState,
   TaskInsights,
   TaskLane,
   TaskSummary,
-  TasksLiveStatus,
 } from "@/types";
 import { InsightsStrip } from "./Insights";
 import { IconButton, ProjectMonogram, StatusDotBadge, Tooltip } from "./chrome";
-import { Icon, type IconName } from "./Icon";
+import { Icon } from "./Icon";
+import { pullRequestPresentation } from "@/lib/presentation";
 
 /** Lane minimum width (`min-w-48`). */
 const LANE_MIN_WIDTH_PX = 192;
@@ -38,30 +37,6 @@ const CARD_PROJECT_ICON_PX = 16;
 /** The toolbar's control height; the menu opens 4px under it. */
 const CONTROL_HEIGHT_PX = 32;
 
-/** PR icon concept and semantic tone (`pullRequestIcons.tsx`). */
-export function pullRequestPresentation(state: PullRequestState | null | undefined): { icon: IconName; color: string } {
-  switch (state) {
-    case "open":
-      return { icon: "pull-request", color: "var(--success-foreground)" };
-    case "merged":
-      return { icon: "merge", color: "var(--tasks-merged)" };
-    case "closed":
-      return { icon: "pull-request-closed", color: "var(--destructive-foreground)" };
-    default:
-      return { icon: "pull-request", color: "var(--muted-foreground)" };
-  }
-}
-
-const LIVE_STATUS_TEXT: Record<TasksLiveStatus, string> = {
-  live: "Live",
-  polling: "Updates every 30s",
-  connecting: "Connecting updates",
-};
-
-export function liveStatusLabel(status: TasksLiveStatus): string {
-  return LIVE_STATUS_TEXT[status];
-}
-
 export interface BoardProps {
   tasks: readonly TaskSummary[];
   insights: TaskInsights | null;
@@ -69,8 +44,6 @@ export interface BoardProps {
   settings: BoardSettings;
   settingsOpen: boolean;
   expandedInsight: InsightId | null;
-  liveStatus: TasksLiveStatus;
-  refreshing: boolean;
   nowMs: number;
   onQueryChange: (query: string) => void;
   onToggleSettings: () => void;
@@ -101,10 +74,10 @@ export function Board(props: BoardProps) {
         <div
           aria-label="Task lanes"
           role="group"
-          className="flex min-h-64 w-full flex-1 overflow-x-auto"
+          className="flex min-h-[256px] w-full flex-1 overflow-x-auto"
           style={{ padding: LANE_GAP_PX }}
         >
-          <div className="flex min-h-64 w-full flex-1 items-stretch" style={{ minWidth: minLanesWidth, gap: LANE_GAP_PX }}>
+          <div className="flex min-h-[256px] w-full flex-1 items-stretch" style={{ minWidth: minLanesWidth, gap: LANE_GAP_PX }}>
             {lanes.map((lane) => (
               <Lane
                 key={lane.id}
@@ -125,15 +98,14 @@ export function Board(props: BoardProps) {
 /** Search field + Board settings pill (`BoardToolbar`). */
 function BoardToolbar(props: BoardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const live = props.liveStatus;
   return (
     <div
       role="toolbar"
       aria-label="Tasks toolbar"
-      className="flex w-full shrink-0 items-center gap-2 border-b border-shell-divider p-2"
+      className="flex w-full shrink-0 items-center gap-[8px] border-b border-shell-divider p-[8px]"
     >
       <div
-        className="flex h-8 min-w-0 flex-1 cursor-text items-center gap-1.5 rounded-full border border-shell-divider-header bg-shell-field pr-1.5 pl-2.5 text-ui hover:bg-shell-control"
+        className="flex h-[32px] min-w-0 flex-1 items-center gap-[6px] rounded-full border border-shell-divider-header bg-shell-field pr-[6px] pl-[10px] text-ui hover:bg-shell-control"
         onMouseDown={(event) => {
           if (event.target !== inputRef.current) {
             event.preventDefault();
@@ -157,42 +129,19 @@ function BoardToolbar(props: BoardProps) {
               props.onQueryChange("");
             }
           }}
-          className="h-full min-w-0 flex-1 bg-transparent text-ui text-foreground outline-none placeholder:text-muted-foreground/70 focus-visible:outline-none"
+          className="h-full min-w-0 flex-1 bg-transparent text-ui text-foreground outline-none placeholder:text-muted-foreground focus-visible:outline-none"
         />
         {props.query ? <IconButton icon="close" label="Clear search" onClick={() => props.onQueryChange("")} /> : null}
-        <Tooltip text={props.refreshing ? "Refreshing tasks" : liveStatusLabel(live)}>
-          <span
-            role="status"
-            aria-label={props.refreshing ? "Refreshing tasks" : liveStatusLabel(live)}
-            className="flex size-6 shrink-0 items-center justify-center"
-          >
-            {props.refreshing ? (
-              <Icon name="spinner" size={12} className="tasks-spin text-muted-foreground" />
-            ) : (
-              <span
-                className="size-1.5 rounded-full"
-                style={{
-                  background:
-                    live === "live"
-                      ? "var(--success)"
-                      : live === "connecting"
-                        ? "var(--warning)"
-                        : "color-mix(in srgb, var(--muted-foreground) 55%, transparent)",
-                }}
-              />
-            )}
-          </span>
-        </Tooltip>
       </div>
       <div className="relative shrink-0" onMouseDown={(event) => event.stopPropagation()}>
-        <Tooltip text={props.settingsOpen ? null : "Board settings"}>
+        <Tooltip text="Board settings">
           <button
             type="button"
             aria-label="Board settings"
             aria-expanded={props.settingsOpen}
             aria-haspopup="menu"
             onClick={props.onToggleSettings}
-            className={`flex size-8 cursor-pointer items-center justify-center rounded-full border border-shell-divider-header hover:bg-shell-highlight ${
+            className={`flex size-[32px] cursor-pointer items-center justify-center rounded-full border border-shell-divider-header hover:bg-shell-highlight ${
               props.settingsOpen ? "bg-shell-highlight text-foreground" : "bg-shell-control text-muted-foreground"
             }`}
           >
@@ -206,11 +155,11 @@ function BoardToolbar(props: BoardProps) {
 }
 
 function MenuGroupLabel({ children }: { children: string }) {
-  return <div className="px-2 py-1 text-xs font-medium text-muted-foreground">{children}</div>;
+  return <div className="px-[8px] py-[4px] text-[12px] leading-[16px] font-medium text-muted-foreground">{children}</div>;
 }
 
 function MenuSeparator() {
-  return <div role="separator" className="-mx-1 my-1 h-px" style={{ background: "color-mix(in srgb, var(--foreground) 8%, transparent)" }} />;
+  return <div role="separator" className="-mx-[4px] my-[4px] h-px" style={{ background: "color-mix(in srgb, var(--foreground) 8%, transparent)" }} />;
 }
 
 function MenuCheckRow({
@@ -237,12 +186,12 @@ function MenuCheckRow({
         event.stopPropagation();
         if (!disabled) onPress();
       }}
-      className={`flex min-h-7 w-full items-center gap-2 rounded-[5px] px-2 py-1 text-left text-ui text-foreground ${
+      className={`flex min-h-[28px] w-full items-center gap-[8px] rounded-[5px] px-[8px] py-[4px] text-left text-[13px] leading-[20px] text-foreground ${
         disabled ? "opacity-50" : "cursor-pointer hover:bg-shell-highlight"
       }`}
     >
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <span className="flex size-4 shrink-0 items-center justify-center">{checked ? <Icon name="check" size={14} /> : null}</span>
+      <span className="flex size-[16px] shrink-0 items-center justify-center">{checked ? <Icon name="check" size={14} /> : null}</span>
     </button>
   );
 }
@@ -259,7 +208,7 @@ function SettingsMenu(props: BoardProps) {
       ref={menuRef}
       role="menu"
       aria-label="Board settings menu"
-      className="absolute right-0 z-30 flex w-[200px] flex-col overflow-y-auto rounded-[10px] bg-popover p-1 text-popover-foreground"
+      className="absolute right-0 z-30 flex w-[200px] flex-col overflow-y-auto rounded-[10px] bg-popover p-[4px] text-popover-foreground"
       style={{
         top: CONTROL_HEIGHT_PX + 4,
         maxHeight: "min(520px, calc(100vh - 52px))",
@@ -326,16 +275,16 @@ function Lane({
   return (
     <section
       aria-label={lane.label}
-      className="flex min-h-0 flex-col bg-tasks-lane p-1.5"
+      className="flex min-h-0 flex-col bg-tasks-lane p-[6px]"
       style={{ minWidth: LANE_MIN_WIDTH_PX, flex: "1 1 0px", borderRadius: LANE_RADIUS_PX }}
     >
-      <header className="flex h-7 w-full shrink-0 items-center justify-between px-2 text-ui text-muted-foreground">
+      <header className="flex h-[28px] w-full shrink-0 items-center justify-between px-[8px] text-[13px] leading-[20px] text-muted-foreground">
         <span className="font-medium">{lane.label}</span>
-        <span className="tabular-nums">{count}</span>
+        <span>{count}</span>
       </header>
-      <div role="list" aria-label={`${lane.label} tasks`} className="flex min-h-0 w-full flex-1 flex-col gap-1.5 overflow-y-auto">
+      <div role="list" aria-label={`${lane.label} tasks`} className="flex min-h-0 w-full flex-1 flex-col gap-[6px] overflow-y-auto">
         {lane.tasks.length === 0 ? (
-          <div className="flex w-full justify-center px-1 py-2.5 text-xs text-muted-foreground">
+          <div className="flex w-full justify-center px-[4px] py-[10px] text-[12px] leading-[16px] text-muted-foreground">
             {searching && lane.total > 0 ? "No matches" : "Nothing here"}
           </div>
         ) : (
@@ -364,12 +313,10 @@ function TaskCard({
   const time = taskCardTimeLabel(task, nowMs);
   const monogram = taskProjectMonogram(task.project);
   const label = taskLabel(task.status, task.attention);
-  const attentionText = task.attention?.question || task.attention?.reason || null;
   const pr = task.pull_request ?? null;
   const prLook = pr ? pullRequestPresentation(pr.state) : null;
   const hasFooter = detail !== "" || pr !== null;
   return (
-    <Tooltip text={attentionText} maxWidth={300}>
       <div
         role="listitem"
         aria-label={`Task #${task.id}: ${task.title}${label ? ` (${label.label})` : ""}`}
@@ -381,21 +328,21 @@ function TaskCard({
             onOpen(task.id);
           }
         }}
-        className="flex w-full shrink-0 cursor-pointer flex-col gap-1.5 rounded-lg bg-tasks-card px-2.5 py-2 shadow-[inset_0_1px_0_var(--tasks-card-edge),inset_0_0_0_1px_var(--tasks-card-ring)] transition-colors [--dot-ring:var(--tasks-card)] hover:bg-tasks-card-hover hover:[--dot-ring:var(--tasks-card-hover)]"
+        className="flex w-full shrink-0 cursor-pointer flex-col gap-[6px] rounded-[8px] bg-tasks-card px-[10px] py-[8px] hover:bg-tasks-card-hover"
       >
-        <div className="flex w-full items-center gap-1.5 text-xs">
-          <StatusDotBadge state={taskStatusDot(task)} ring="var(--dot-ring)">
+        <div className="flex w-full items-center gap-[6px] text-[12px] leading-[16px]">
+          <StatusDotBadge state={taskStatusDot(task)} ring="var(--tasks-card)">
             <ProjectMonogram text={monogram.letter} color={monogram.color} size={CARD_PROJECT_ICON_PX} />
           </StatusDotBadge>
-          <span className="min-w-0 flex-1 truncate text-muted-foreground tabular-nums">#{task.id}</span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">#{task.id}</span>
           {label ? <span className="sr-only">{label.label}</span> : null}
-          <span className="shrink-0 tabular-nums" style={{ color: "color-mix(in srgb, var(--muted-foreground) 80%, transparent)" }}>
+          <span className="shrink-0" style={{ color: "color-mix(in srgb, var(--muted-foreground) 80%, transparent)" }}>
             {time}
           </span>
         </div>
-        <div className="w-full text-sm text-foreground [overflow-wrap:anywhere]">{task.title}</div>
+        <div className="w-full text-[14px] leading-[20px] text-foreground [overflow-wrap:anywhere]">{task.title}</div>
         {hasFooter ? (
-          <div className="flex w-full items-center gap-2 text-xs text-muted-foreground tabular-nums">
+          <div className="flex w-full items-center gap-[8px] text-[12px] leading-[16px] text-muted-foreground">
             <span className="min-w-0 flex-1 truncate">{detail}</span>
             {pr && prLook ? (
               <button
@@ -407,7 +354,7 @@ function TaskCard({
                   onOpenPullRequest(pr.url);
                 }}
                 onKeyDown={(event) => event.stopPropagation()}
-                className="flex shrink-0 cursor-pointer items-center gap-1 rounded text-ui leading-4 hover:underline"
+                className="flex shrink-0 cursor-pointer items-center gap-[4px] rounded-[4px] text-[13px] leading-[16px]"
                 style={{ color: prLook.color }}
               >
                 <Icon name={prLook.icon} size={14} />#{pr.number}
@@ -416,6 +363,5 @@ function TaskCard({
           </div>
         ) : null}
       </div>
-    </Tooltip>
   );
 }
